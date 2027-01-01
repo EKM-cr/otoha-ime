@@ -1,5 +1,6 @@
 // 许可证：GPL-3.0-or-later
 #include <cstdio>
+#include <string_view>
 
 #include "client.h"
 #define CHECK(expr)                                           \
@@ -46,7 +47,34 @@ int main() {
     return true;
   };
   CHECK(enter("nihao") && !r.preedit.empty() && !r.candidates.empty());
+  const auto oldRevision = engine.revision();
   CHECK(enter(" ") && !r.commit.empty() && !engine.composing());
+  CHECK(oldRevision != engine.revision());
+  // 分两次点选，按候选文本定位，避免依赖特定模型给出的排序。
+  auto click = [&](std::wstring_view text) -> BYTE {
+    for (int page = 0; page < 10; ++page) {
+      for (size_t pos = 0; pos < r.candidates.size();) {
+        auto end = r.candidates.find(L'\n', pos);
+        if (end == std::wstring::npos) end = r.candidates.size();
+        if (end >= pos + 3 &&
+            std::wstring_view(r.candidates).substr(pos + 3, end - pos - 3) == text)
+          return static_cast<BYTE>(0x81 + r.candidates[pos + 1] - L'1');
+        pos = end + 1;
+      }
+      if (!engine.send(6, r) || !r.consumed) break;
+    }
+    return 0;
+  };
+  for (int i = 0; i < 2; ++i) {
+    CHECK(enter("hongwen"));
+    BYTE prefix = click(L"红");
+    CHECK(prefix && engine.send(prefix, r) && r.consumed && r.commit.empty() &&
+          engine.composing());
+    BYTE tail = click(L"温");
+    CHECK(tail && engine.send(tail, r) && r.consumed && r.commit == L"红温" &&
+          !engine.composing());
+    CHECK(engine.send(tail, r) && r.commit.empty() && !engine.composing());
+  }
   CHECK(enter("zhongguo1") && !r.commit.empty());
   CHECK(enter("=1+2*3 ") && r.commit==L"7");
   CHECK(enter("=37c>f ") && r.commit==L"98.6 °F");

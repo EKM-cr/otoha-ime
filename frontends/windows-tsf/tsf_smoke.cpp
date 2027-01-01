@@ -1,6 +1,7 @@
 // 直接测试 COM 工厂、真实 TSF 线程管理器和按键接口。全程不写注册表。
 // 许可证：GPL-3.0-or-later
 #include "client.h"
+#include "edit_once.h"
 #include "identity.h"
 #include <msctf.h>
 #include <wrl/client.h>
@@ -16,6 +17,27 @@
   } while (0)
 
 int main() {
+  // 同步写入中嵌套回调、写入后重复回调、请求结束后才到达的回调都不能重写。
+  std::wstring document;
+  auto insert = [&] {
+    document += L"红温";
+    return S_OK;
+  };
+  otoha::EditOnce first;
+  HRESULT nested = S_OK;
+  CHECK(first.run([&] {
+    nested = first.run(insert);
+    return insert();
+  }) == S_OK);
+  CHECK(FAILED(nested) && first.run(insert) == S_OK);
+  first.finish();
+  CHECK(first.run(insert) == S_OK && document == L"红温");
+  otoha::EditOnce late, denied, second;
+  late.finish();
+  CHECK(FAILED(late.run(insert)));
+  CHECK(denied.run([] { return E_ACCESSDENIED; }) == E_ACCESSDENIED);
+  CHECK(denied.run(insert) == E_ACCESSDENIED && document == L"红温");
+  CHECK(second.run(insert) == S_OK && document == L"红温红温");
   using Microsoft::WRL::ComPtr;
   CHECK(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)));
   auto here = otoha::modulePath(nullptr);

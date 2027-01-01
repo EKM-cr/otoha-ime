@@ -267,6 +267,7 @@ void Engine::close() {
   if (clicks_) CloseHandle(clicks_);
   process_ = input_ = output_ = clicks_ = nullptr;
   frame_ = 0;
+  ++revision_;
   initialized_ = composing_ = matrix_ = false;
   allowContext_ = false;
   restore_ = false;
@@ -370,6 +371,7 @@ bool Engine::send(BYTE code, Result& reply, const BeforeCursor* context,
   composing_ = panel_ ? (data.bytes[0] & 2) != 0 : !reply.preedit.empty();
   matrix_ = (data.bytes[0] & 4) != 0;
   ++frame_;
+  ++revision_;
   return true;
 }
 BYTE Engine::takeClick() {

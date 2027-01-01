@@ -14,6 +14,7 @@
 #include <new>
 
 #include "identity.h"
+#include "edit_once.h"
 
 namespace {
 using Microsoft::WRL::ComPtr;
@@ -127,6 +128,16 @@ class Edit final : public ITfEditSession, public Counted {
   ULONG STDMETHODCALLTYPE AddRef() override { return retain(); }
   ULONG STDMETHODCALLTYPE Release() override { return release(); }
   HRESULT STDMETHODCALLTYPE DoEditSession(TfEditCookie cookie) override {
+    return once_.run([&] { return apply(cookie); });
+  }
+  void finish() { once_.finish(); }
+  bool capture = false, located = false;
+  BeforeCursor before;
+  RECT rect{};
+
+ private:
+  EditOnce once_;
+  HRESULT apply(TfEditCookie cookie) {
     TF_SELECTION selection{};
     ULONG n = 0;
     if (FAILED(ctx_->GetSelection(cookie, TF_DEFAULT_SELECTION, 1, &selection,
@@ -178,11 +189,6 @@ class Edit final : public ITfEditSession, public Counted {
     }
     return S_OK;
   }
-  bool capture = false, located = false;
-  BeforeCursor before;
-  RECT rect{};
-
- private:
   ComPtr<ITfContext> ctx_;
   std::wstring text_;
 };
@@ -195,9 +201,9 @@ bool edit(ITfContext* ctx, TfClientId id, const std::wstring& text, RECT& rect,
   task->capture = before != nullptr;
   HRESULT result = E_FAIL;
   DWORD flags = TF_ES_SYNC | (text.empty() ? TF_ES_READ : TF_ES_READWRITE);
-  if (FAILED(ctx->RequestEditSession(id, task.Get(), flags, &result)) ||
-      result != S_OK)
-    return false;
+  HRESULT hr = ctx->RequestEditSession(id, task.Get(), flags, &result);
+  task->finish();
+  if (FAILED(hr) || result != S_OK) return false;
   if (task->located) rect = task->rect;
   if (before) *before = task->before;
   return true;
@@ -238,6 +244,7 @@ class Service final : public ITfTextInputProcessorEx,
   }
   void click() {
     BYTE code = engine_.takeClick();
+    const auto revision = engine_.revision();
     if (!code || dispatching_ || mode_.english() || !manager_ || !field_ ||
         GetFocus() != field_ ||
         GetWindowThreadProcessId(GetForegroundWindow(), nullptr) !=
@@ -246,7 +253,8 @@ class Service final : public ITfTextInputProcessorEx,
     ComPtr<ITfDocumentMgr> doc;
     ComPtr<ITfContext> ctx;
     if (FAILED(manager_->GetFocus(&doc)) || !doc || FAILED(doc->GetTop(&ctx)) ||
-        !ctx || ctx.Get() != composingContext_.Get())
+        !ctx || ctx.Get() != composingContext_.Get() ||
+        revision != engine_.revision())
       return;
     mode_.cancel();
     dispatch(ctx.Get(), code, true);
@@ -444,6 +452,7 @@ class Service final : public ITfTextInputProcessorEx,
       bool& busy;
       ~Guard() { busy = false; }
     } guard{dispatching_};
+    const auto revision = engine_.revision();
     try {
       POINT pt{};
       GetCursorPos(&pt);
@@ -457,6 +466,10 @@ class Service final : public ITfTextInputProcessorEx,
         reset();
         return false;
       }
+      // 查询焦点和取得编辑锁时宿主可以重入，旧点击不能落到下一段拼音上。
+      if (mouse && (revision != engine_.revision() || GetFocus() != field_ ||
+                    ctx != composingContext_.Get()))
+        return false;
       Result out;
       if (!engine_.send(code, out, &before, &rect)) {
         reset();
