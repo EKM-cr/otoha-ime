@@ -1,15 +1,50 @@
 // 使用系统注册的音羽，只向本进程的 RichEdit 发送固定测试键。
 // 许可证：GPL-3.0-or-later
-#include "identity.h"
 #include <msctf.h>
 #include <richedit.h>
 #include <wrl/client.h>
+
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string_view>
+
+#include "identity.h"
 
 namespace {
 using Microsoft::WRL::ComPtr;
 using namespace otoha;
+namespace fs = std::filesystem;
+// 仅供本测试进程及其引擎使用，独立于用户的配置和学习库。
+struct IsolatedProfile {
+  fs::path root;
+  bool prepare() {
+    GUID guid{};
+    wchar_t tempName[48]{};
+    if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, tempName, 48))
+      return false;
+    auto base = fs::temp_directory_path() / tempName;
+    if (!fs::create_directory(base)) return false;
+    root = base;
+    if (!fs::create_directory(root / L"OtohaTSF")) return false;
+    std::ofstream config(root / L"OtohaTSF" / L"settings.json");
+    config << R"({"learn_words":true,"remember_apps":true})";
+    config.close();
+    return config.good() &&
+           SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str());
+  }
+  ~IsolatedProfile() {
+    if (root.empty()) return;
+    std::error_code ec;
+    auto dir = root / L"OtohaTSF";
+    for (auto file :
+         {L"settings.json", L"memory.lock", L"memory.new", L"memory.bin"})
+      fs::remove(dir / file, ec);
+    fs::remove(dir, ec);
+    fs::remove(root, ec);
+  }
+};
+IsolatedProfile profile;
 
 void pump() {
   MSG msg{};
@@ -64,6 +99,14 @@ bool test(ITfThreadMgr* mgr, HWND field) {
   wchar_t value[16]{};
   GetWindowTextW(field, value, 16);
   if (std::wstring_view(value) != L"你好你好") return false;
+  // 默认空格提交不写习惯。主动选词后等待引擎处理成功回执。
+  const auto data = profile.root / L"OtohaTSF" / L"memory.bin";
+  if (fs::exists(data)) return false;
+  SetWindowTextW(field, L"");
+  for (auto k : std::wstring_view(L"NIHAO1"))
+    if (!press(k, true)) return false;
+  for (int i = 0; i < 200 && !fs::exists(data); ++i) pump();
+  if (!fs::exists(data)) return false;
   // 退格后的原文应直接上屏。英文放行字母，空缓冲单按再切回中文。
   SetWindowTextW(field, L"");
   for (auto key : std::wstring_view(L"NIHAOP\b"))
@@ -122,6 +165,7 @@ bool run() {
 }  // namespace
 
 int main() {
+  if (!profile.prepare()) return 1;
   if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
   HMODULE rich =
       LoadLibraryExW(L"msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);

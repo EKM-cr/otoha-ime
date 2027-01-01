@@ -23,7 +23,7 @@ inline bool needsContext(BYTE code) {
   return (code >= 'a' && code <= 'z') || code == '\'' || code == VK_BACK ||
          code == VK_TAB || code == 7 || code == ';' || code == '.' ||
          code == ':' || code == 0xa2 || code == 0xa3 || code == 0xa6 ||
-         code == 0xa9 || code == 0x90;
+         code == 0xa9 || code == 0x90 || code == 0xac;
 }
 
 // 仅翻译当前输入法需要的按键。零表示交回宿主。
@@ -53,6 +53,10 @@ class InputMode {
     return allowed;
   }
   void toggle() { english_ = !english_; }
+  void restore(bool english) {
+    cancel();
+    english_ = english;
+  }
 
  private:
   bool pending_ = false;
@@ -74,15 +78,31 @@ class Engine {
   void close();
   bool composing() const { return composing_; }
   bool contextAllowed() const { return initialized_ && allowContext_; }
+  bool initialized() const { return initialized_; }
   bool matrix() const { return matrix_; }
+  bool rememberApps() const { return (preferences_ & 4) != 0; }
+  void restoreMode(InputMode& mode) {
+    if (restore_ && rememberApps()) mode.restore((preferences_ & 8) != 0);
+    restore_ = false;
+  }
+  void committed() {
+    if (preferences_ & 2) notify(0xb0);
+  }
+  void rememberMode(bool english) {
+    if (rememberApps()) notify(english ? 0xb2 : 0xb1);
+  }
 
  private:
   bool read(void* dst, DWORD length, DWORD timeout);
   bool fail();
+  void notify(BYTE code);
   HANDLE process_ = nullptr, input_ = nullptr, output_ = nullptr;
   HANDLE clicks_ = nullptr;
   DWORD frame_ = 0;
-  bool initialized_ = false, composing_ = false, panel_ = false, matrix_ = false;
+  bool initialized_ = false, composing_ = false, panel_ = false,
+       matrix_ = false;
   bool allowContext_ = false;
+  bool restore_ = false;
+  BYTE preferences_ = 0;
 };
 }  // namespace otoha

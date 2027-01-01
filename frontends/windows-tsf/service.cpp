@@ -1,14 +1,18 @@
 // Windows 桌面文字服务。预编辑只在候选窗显示，上屏才写入宿主选区。
 // 许可证：GPL-3.0-or-later
 #include "client.h"
+
 #include <commctrl.h>
 #include <msctf.h>
+
 #include <initguid.h>
 #include <inputscope.h>
 #include <wrl/client.h>
+
 #include <algorithm>
 #include <atomic>
 #include <new>
+
 #include "identity.h"
 
 namespace {
@@ -251,7 +255,7 @@ class Service final : public ITfTextInputProcessorEx,
   void warmup() noexcept {
     HWND focus = GetFocus();
     // 注册按键接收器期间也可能同步回调焦点事件，须等通知窗口准备好。
-    if (!manager_ || !focus || mode_.english() ||
+    if (!manager_ || !focus ||
         GetWindowThreadProcessId(GetForegroundWindow(), nullptr) !=
             GetCurrentThreadId())
       return;
@@ -266,6 +270,22 @@ class Service final : public ITfTextInputProcessorEx,
     composingContext_.Reset();
     field_ = nullptr;
     engine_.reset();
+  }
+  void restoreMode(ITfContext* ctx, WPARAM w) noexcept {
+    if (engine_.initialized()) {
+      engine_.restoreMode(mode_);
+      return;
+    }
+    if ((!InputMode::shift(w) &&
+         !translateKey(w, engine_.composing(), engine_.matrix())) ||
+        !ctx || disabled(ctx))
+      return;
+    try {
+      if (engine_.start(module, true, wake_) && engine_.ready(2000))
+        engine_.restoreMode(mode_);
+    } catch (...) {
+      engine_.close();
+    }
   }
 
  public:
@@ -324,10 +344,10 @@ class Service final : public ITfTextInputProcessorEx,
     events_ = events;
     manager_ = mgr;
     // 仅接收唤醒消息，不显示窗口、不接管焦点。创建失败时仍可用键盘。
-    wake_ = CreateWindowExW(0, L"STATIC", nullptr, 0, 0, 0, 0, 0,
-                            HWND_MESSAGE, nullptr, module, nullptr);
+    wake_ = CreateWindowExW(0, L"STATIC", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE,
+                            nullptr, module, nullptr);
     if (wake_ && !SetWindowSubclass(wake_, listener, 1,
-                                     reinterpret_cast<DWORD_PTR>(this))) {
+                                    reinterpret_cast<DWORD_PTR>(this))) {
       DestroyWindow(wake_);
       wake_ = nullptr;
     }
@@ -392,18 +412,20 @@ class Service final : public ITfTextInputProcessorEx,
                                           BOOL* eat) override {
     if (!eat) return E_POINTER;
     // 交还宿主的组合键可能只经过试探回调。
+    restoreMode(ctx, w);
     if (!InputMode::shift(w)) mode_.cancel();
-    *eat =
-        (InputMode::shift(w)
-             ? !shortcutDown()
-             : !mode_.english() && translateKey(w, engine_.composing(),engine_.matrix()) != 0) &&
-        !disabled(ctx);
+    *eat = (InputMode::shift(w)
+                ? !shortcutDown()
+                : !mode_.english() && translateKey(w, engine_.composing(),
+                                                   engine_.matrix()) != 0) &&
+           !disabled(ctx);
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE OnKeyDown(ITfContext* ctx, WPARAM w, LPARAM flags,
                                       BOOL* eat) override {
     if (!eat) return E_POINTER;
     *eat = FALSE;
+    restoreMode(ctx, w);
     if (InputMode::shift(w)) {
       mode_.press(flags, !shortcutDown() && !disabled(ctx));
       *eat = mode_.pending(w);
@@ -411,7 +433,7 @@ class Service final : public ITfTextInputProcessorEx,
     }
     mode_.cancel();
     if (mode_.english()) return S_OK;
-    BYTE code = translateKey(w, engine_.composing(),engine_.matrix());
+    BYTE code = translateKey(w, engine_.composing(), engine_.matrix());
     if (code) *eat = dispatch(ctx, code);
     return S_OK;
   }
@@ -427,8 +449,11 @@ class Service final : public ITfTextInputProcessorEx,
       GetCursorPos(&pt);
       RECT rect = mouse ? anchor_ : RECT{pt.x, pt.y, pt.x, pt.y};
       BeforeCursor before;
-      if (disabled(ctx) || !engine_.start(module,true,wake_) || !engine_.ready(2000) ||
-          !edit(ctx, id_, {}, rect, engine_.contextAllowed() && needsContext(code) ? &before : nullptr)) {
+      if (disabled(ctx) || !engine_.start(module, true, wake_) ||
+          !engine_.ready(2000) ||
+          !edit(ctx, id_, {}, rect,
+                engine_.contextAllowed() && needsContext(code) ? &before
+                                                               : nullptr)) {
         reset();
         return false;
       }
@@ -441,6 +466,8 @@ class Service final : public ITfTextInputProcessorEx,
         reset();
         return false;
       }
+      // 宿主确认插入后再记录选择。被拒绝的编辑会话不学习。
+      if (!out.commit.empty()) engine_.committed();
       composingContext_ = engine_.composing() ? ctx : nullptr;
       field_ = engine_.composing() ? GetFocus() : nullptr;
       anchor_ = rect;
@@ -461,9 +488,14 @@ class Service final : public ITfTextInputProcessorEx,
     if (!eat) return E_POINTER;
     *eat = FALSE;
     if (!mode_.release(w, !shortcutDown()) || disabled(ctx)) return S_OK;
+    RECT rect{};
+    if (engine_.rememberApps() && !edit(ctx, id_, {}, rect)) return S_OK;
     // 交给引擎提交已编辑的原文，不向宿主发送回车。
-    if (engine_.composing() && !dispatch(ctx, engine_.matrix() ? 0xab : VK_RETURN)) return S_OK;
+    if (engine_.composing() &&
+        !dispatch(ctx, engine_.matrix() ? 0xab : VK_RETURN))
+      return S_OK;
     mode_.toggle();
+    engine_.rememberMode(mode_.english());
     *eat = TRUE;
     return S_OK;
   }

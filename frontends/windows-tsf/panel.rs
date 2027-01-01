@@ -215,7 +215,11 @@ fn snapshot(s: &SessionFsm) -> PanelSnapshot {
         .map(|(i, c)| CandidateInput {
             label: (i + 1).to_string(),
             text: c.text.clone(),
-            comment: c.comment.clone(),
+            comment: if c.is_learned() && c.comment.is_empty() {
+                "习".to_owned()
+            } else {
+                c.comment.clone()
+            },
             underline_start: 0,
             underline_end: c.underline_bytes,
             ghost_punct: None,

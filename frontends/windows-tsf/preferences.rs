@@ -17,6 +17,8 @@ pub struct Preferences {
     pub typo: bool,
     pub fuzzy: u16,
     pub no_context: bool,
+    pub learn_words: bool,
+    pub remember_apps: bool,
     pub no_windows: bool,
     pub no_tools: bool,
     pub ascii_punct: bool,
@@ -31,8 +33,11 @@ pub fn home() -> Option<PathBuf> {
 }
 impl Preferences {
     pub fn read() -> Self {
-        home()
-            .and_then(|dir| std::fs::File::open(dir.join("settings.json")).ok())
+        home().map(|dir| Self::read_from(&dir)).unwrap_or_default()
+    }
+    pub fn read_from(dir: &std::path::Path) -> Self {
+        std::fs::File::open(dir.join("settings.json"))
+            .ok()
             .and_then(|file| serde_json::from_reader::<_, Self>(file.take(262145)).ok())
             .unwrap_or_default()
     }

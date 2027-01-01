@@ -21,6 +21,7 @@ use std::{
 use zeroize::{Zeroize, Zeroizing};
 
 mod matrix;
+mod memory;
 #[cfg(windows)]
 mod panel;
 mod preferences;
@@ -28,6 +29,7 @@ mod window;
 use preferences::Preferences;
 
 struct Engine {
+    memory: memory::Memory,
     prefs: Preferences,
     pack: LoadedPack,
     pinyin: PinyinEngine,
@@ -76,6 +78,7 @@ impl Engine {
         cfg.sanitize();
         pack.model.apply_runtime_config(&cfg);
         Ok(Self {
+            memory: Default::default(),
             prefs,
             pack,
             pinyin,
@@ -139,6 +142,10 @@ impl Engine {
             app: None,
             trace_context: None,
         };
+        let has_context = req
+            .context_before_cursor
+            .as_ref()
+            .is_some_and(|s| !s.trim().is_empty());
         let mut out = run_compose(
             &req,
             &self.cfg,
@@ -150,7 +157,7 @@ impl Engine {
             &self.pack.rules,
             &self.pack.policy,
             &self.prefs,
-            None,
+            self.cfg.learning_enabled.then_some(&self.memory.index),
             &mut ComposeLruCache::new(0),
             &mut HashMap::new(),
             Instant::now(),
@@ -189,7 +196,7 @@ impl Engine {
         {
             shown.insert_str(0, &fsm.tail()[..cut]);
         }
-        let candidates = out
+        let mut candidates: Vec<_> = out
             .candidates
             .into_iter()
             .map(|c| FsmCandidate {
@@ -198,6 +205,8 @@ impl Engine {
                 preedit: c.preedit,
                 comment: c.comment,
                 source: c.source,
+                learned_pinyin_key: c.learned_pinyin_key.unwrap_or_default(),
+                learned_word: c.learned_word.unwrap_or_default(),
                 start: c.start,
                 end: c.end,
                 underline_bytes: if self.prefs.no_underline {
@@ -208,6 +217,12 @@ impl Engine {
                 ..Default::default()
             })
             .collect();
+        self.memory.rank(
+            &mut candidates,
+            fsm.raw().len(),
+            !cycle && !fsm.is_matrix_active() && cut == 0 && fsm.pinned_spans().is_empty(),
+            has_context,
+        );
         fsm.apply_compose_response(
             out.display_preedit,
             out.prev_syllable_cut,
@@ -231,6 +246,9 @@ impl Engine {
 // 可打印键按 ASCII 传输，非打印键占用控制区。零表示只清空会话。
 fn key(code: u8) -> Option<FsmKeyEvent> {
     use otoha_session::session_fsm::{FSM_MOD_CTRL, FSM_MOD_SHIFT};
+    if code == 0xac {
+        return Some(FsmKeyEvent::new(Key::BackSpace, 0, FSM_MOD_SHIFT, 0));
+    }
     if (0xa0..=0xa8).contains(&code) {
         let k = [
             Key::Left,
@@ -373,6 +391,21 @@ fn serve(
     let mut session = SessionFsm::new();
     session.ascii_punct = engine.prefs.ascii_punct;
     let external = publish.is_some();
+    // 只向支持成功上屏回执的新版系统前端开放学习。离线试打与旧进程不写入。
+    let personal = external && std::env::args_os().any(|a| a == "--personal");
+    if personal {
+        let mut n = [0];
+        input.read_exact(&mut n)?;
+        let mut app = vec![0; n[0] as usize];
+        input.read_exact(&mut app)?;
+        let app = if engine.prefs.remember_apps {
+            std::str::from_utf8(&app).unwrap_or_default()
+        } else {
+            ""
+        };
+        engine.cfg.learning_enabled = engine.prefs.learn_words;
+        engine.memory = memory::Memory::open(preferences::home(), engine.prefs.learn_words, app);
+    }
     session.set_matrix_config(otoha_session::matrix_state::MatrixConfig {
         chunk_grid_enabled: external,
         ..Default::default()
@@ -399,7 +432,13 @@ fn serve(
     })?;
     // 仅新客户端请求此字节，旧进程仍可用原有握手。关闭消歧时宿主跳过读取。
     if std::env::args_os().any(|a| a == "--preferences") {
-        output.write_all(&[u8::from(!engine.prefs.no_context)])?;
+        let mut flags = u8::from(!engine.prefs.no_context);
+        if personal {
+            flags |= u8::from(engine.prefs.learn_words) << 1;
+            flags |= u8::from(engine.prefs.remember_apps) << 2;
+            flags |= u8::from(engine.memory.initial == Some(true)) << 3;
+        }
+        output.write_all(&[flags])?;
     }
     output.flush()?;
     let mut code = [0];
@@ -427,6 +466,18 @@ fn serve(
             context.zeroize();
         }
         let k = code[0];
+        // 单向回执和模式通知不产生候选帧，不能推进鼠标帧号。
+        if personal && (0xb0..=0xb2).contains(&k) {
+            if k == 0xb0 {
+                engine.memory.accept();
+            } else {
+                engine.memory.set_mode(k == 0xb2);
+            }
+            continue;
+        }
+        if engine.cfg.learning_enabled && !session.is_composing() && k.is_ascii_lowercase() {
+            engine.memory.refresh();
+        }
         if !session.is_composing() && matches!(k, b'.' | b':') {
             session.last_key_was_digit = context
                 .as_deref()
@@ -465,9 +516,18 @@ fn serve(
                 }
             }
         };
-        if action.need_compose {
+        if action.has_forget
+            && let Some(c) = session.candidates().get(action.forget_candidate_idx)
+            && engine.memory.forget(c)
+        {
+            session.on_forget_succeeded();
+            engine.compose(&mut session, &cfg, false, context.take());
+        } else if action.need_compose {
             engine.compose(&mut session, &cfg, action.is_cycle_or_hint, context.take());
         }
+        engine
+            .memory
+            .stage(session.last_commit(), k, &engine.pack.lexicon);
         let consumed = action.consumed;
         if !session.is_composing() {
             engine.windows.clear();
