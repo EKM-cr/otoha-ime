@@ -10,7 +10,8 @@ use otoha_rt::{
     protocol::{ComposeRequest, VERSION},
 };
 use otoha_session::session_fsm::{
-    FsmCandidate, FsmConfig, FsmKeyCode as Key, FsmKeyEvent, SessionFsm,
+    FsmCandidate, FsmConfig, FsmCycleKey, FsmKeyCode as Key, FsmKeyEvent, SessionFsm,
+    auto_commit_punct_bit,
 };
 use std::{
     collections::HashMap,
@@ -25,6 +26,7 @@ mod memory;
 #[cfg(windows)]
 mod panel;
 mod preferences;
+mod studio;
 mod window;
 use preferences::Preferences;
 
@@ -53,29 +55,7 @@ impl Engine {
             .map(|file| otoha_rt::pinyin::load_custom_double_pinyin(&file))
             .unwrap_or_else(|| builtin_double_pinyin_defs().remove(0));
         let pinyin = PinyinEngine::build(&pack.lexicon, custom);
-        let mut cfg = RuntimeConfig {
-            learning_enabled: false,
-            stats_enabled: false,
-            auto_app_mode_enabled: false,
-            context_disambiguation_enabled: false,
-            input_scheme: if prefs.scheme.is_empty() {
-                "full_pinyin".into()
-            } else {
-                prefs.scheme.clone()
-            },
-            traditional_chinese: prefs.traditional,
-            candidate_page_size: prefs.size() as usize,
-            typo_1edit_enabled: prefs.typo,
-            fuzzy_pinyin_mask: prefs.fuzzy & 2047,
-            candidate_underline: !prefs.no_underline,
-            double_pinyin_preedit_mode: if prefs.compact {
-                "compact".into()
-            } else {
-                "expanded".into()
-            },
-            ..Default::default()
-        };
-        cfg.sanitize();
+        let cfg = prefs.runtime();
         pack.model.apply_runtime_config(&cfg);
         Ok(Self {
             memory: Default::default(),
@@ -89,30 +69,6 @@ impl Engine {
 
     fn compose(&mut self, fsm: &mut SessionFsm, cfg: &FsmConfig, cycle: bool) {
         let (cycle_index, allow_hint) = fsm.prepare_compose_request(cycle, cfg);
-        // 明确的等号入口不与普通拼音抢首选，也能直接输入日期等关键词。
-        if cfg.tools_calculator
-            && fsm.seg_start() == 0
-            && let Some(name) = fsm.raw().strip_prefix('=')
-            && matches!(
-                name,
-                "date" | "time" | "datetime" | "timestamp" | "utc" | "lunar" | "uuid" | "hex"
-            )
-        {
-            let items = otoha_rt::tools::evaluate_tools(name, &self.cfg.tools_enabled)
-                .into_iter()
-                .map(|v| FsmCandidate {
-                    canonical_text: v.text.clone(),
-                    text: v.text,
-                    preedit: fsm.raw().into(),
-                    comment: v.comment,
-                    source: "otoha_tool".into(),
-                    end: fsm.raw().len(),
-                    ..Default::default()
-                })
-                .collect();
-            fsm.apply_compose_response(None, None, items, 0, false, 0, false, cfg);
-            return;
-        }
         let full = self.prefs.no_windows
             || self.cfg.input_scheme != "full_pinyin"
             || fsm.is_matrix_active()
@@ -370,8 +326,22 @@ fn serve(
         ..Default::default()
     });
     let cfg = FsmConfig {
-        tools_calculator: !engine.prefs.no_tools,
-        tools_unicode: !engine.prefs.no_tools,
+        tools_calculator: engine.cfg.tools_enabled.any_eq_tool_enabled(),
+        tools_unicode: engine.cfg.tools_enabled.unicode,
+        select_char_brackets: engine.cfg.select_char_brackets,
+        smart_number_punct: engine.cfg.smart_number_punct,
+        punct_auto_commit: engine.cfg.punct_auto_commit,
+        punct_auto_commit_mask: engine
+            .cfg
+            .punct_auto_commit_keys
+            .iter()
+            .filter_map(|key| key.bytes().next())
+            .fold(0, |mask, b| mask | auto_commit_punct_bit(b)),
+        cycle_key: match engine.cfg.sentence_cycle_key.as_str() {
+            "grave" => FsmCycleKey::Grave,
+            "off" => FsmCycleKey::Off,
+            _ => FsmCycleKey::Tab,
+        },
         comma_period_paging: engine.prefs.comma_paging,
         brace_punct_mode: engine.prefs.brace.min(2),
         page_size: if external { engine.prefs.size() } else { 5 },
@@ -489,6 +459,9 @@ fn serve(
 }
 
 fn main() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--studio")) {
+        return studio::serve();
+    }
     #[cfg(windows)]
     let popup = if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--panel")) {
         Some(panel::start()?)

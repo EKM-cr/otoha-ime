@@ -294,10 +294,10 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4], bool)> {
     } else {
         prefs.scale.clamp(75, 150) as f32 / 100.
     };
-    let font = if prefs.font_size == 0 {
+    let font = if prefs.font_size == 0. {
         17.5
     } else {
-        prefs.font_size.clamp(12, 24) as f32
+        prefs.font_size.clamp(11., 28.)
     };
     let max_width = if prefs.width == 0 {
         800.

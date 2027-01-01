@@ -85,7 +85,10 @@ int main() {
   CHECK(enter("=1+2*3 ") && r.commit==L"7");
   CHECK(enter("=37c>f ") && r.commit==L"98.6 °F");
   CHECK(enter("=fh1") && r.commit==L"「");
-  CHECK(enter("=date ") && r.commit.size()==10 && r.commit[4]=='-');
+  CHECK(enter("date") && r.candidates.find(L"-") != std::wstring::npos);
+  engine.reset();
+  CHECK(enter("=sqrt(144) ") && r.commit==L"12");
+  CHECK(enter("=pwd(20) ") && r.commit.size()==20);
   CHECK(enter("u+4e2d ") && r.commit==L"中");
   CHECK(enter("u+1f600\x81") && r.commit==L"😀");
   CHECK(enter("nihao[") && r.commit==L"你");

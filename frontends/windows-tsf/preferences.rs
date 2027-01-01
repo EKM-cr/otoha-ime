@@ -1,15 +1,18 @@
 //! 只读用户主动保存的前端选项，不把运行时状态或打字历史写回配置。
-use otoha_rt::{composer::UserPhraseLookup, config::UserPhrase};
+use otoha_rt::{
+    composer::UserPhraseLookup,
+    config::{RuntimeConfig, ToolsConfig, UserPhrase},
+};
 use std::{io::Read, path::PathBuf};
 
-#[derive(Default, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub scheme: String,
     pub theme: String,
     pub reduced_motion: bool,
     pub scale: u16,
-    pub font_size: u8,
+    pub font_size: f32,
     pub width: u16,
     pub page_size: u8,
     pub traditional: bool,
@@ -21,6 +24,14 @@ pub struct Preferences {
     pub remember_apps: bool,
     pub no_windows: bool,
     pub no_tools: bool,
+    pub tools_enabled: ToolsConfig,
+    pub no_abbr: bool,
+    pub no_brackets: bool,
+    pub no_smart_number: bool,
+    pub no_auto_punct: bool,
+    pub punct_keys: Option<Vec<String>>,
+    pub cycle_key: String,
+    pub auto_theme: bool,
     pub ascii_punct: bool,
     pub no_underline: bool,
     pub brace: u8,
@@ -41,11 +52,65 @@ impl Preferences {
             .and_then(|file| serde_json::from_reader::<_, Self>(file.take(262145)).ok())
             .unwrap_or_default()
     }
+    pub fn tools(&self) -> ToolsConfig {
+        if self.no_tools {
+            // 兼容只有总开关的旧配置，首次保存后改用九个独立开关。
+            ToolsConfig {
+                datetime: false,
+                uuid: false,
+                calculator: false,
+                unicode: false,
+                emoji: false,
+                lunar: false,
+                converter: false,
+                random: false,
+                symbols: false,
+            }
+        } else {
+            self.tools_enabled.clone()
+        }
+    }
+    pub fn runtime(&self) -> RuntimeConfig {
+        let mut cfg = RuntimeConfig {
+            learning_enabled: false,
+            stats_enabled: false,
+            auto_app_mode_enabled: false,
+            context_disambiguation_enabled: false,
+            tools_enabled: self.tools(),
+            input_scheme: if self.scheme.is_empty() {
+                "full_pinyin".into()
+            } else {
+                self.scheme.clone()
+            },
+            traditional_chinese: self.traditional,
+            candidate_page_size: self.size() as usize,
+            typo_1edit_enabled: self.typo,
+            abbr_pinyin_enabled: !self.no_abbr,
+            fuzzy_pinyin_mask: self.fuzzy & 2047,
+            candidate_underline: !self.no_underline,
+            comma_period_paging: self.comma_paging,
+            select_char_brackets: !self.no_brackets,
+            smart_number_punct: !self.no_smart_number,
+            punct_auto_commit: !self.no_auto_punct,
+            sentence_cycle_key: self.cycle_key.clone(),
+            double_pinyin_preedit_mode: if self.compact {
+                "compact".into()
+            } else {
+                "expanded".into()
+            },
+            ..Default::default()
+        };
+        if let Some(keys) = &self.punct_keys {
+            cfg.punct_auto_commit_keys.clone_from(keys);
+        }
+        cfg.sanitize();
+        cfg
+    }
     pub fn size(&self) -> u8 {
         if (3..=9).contains(&self.page_size) {
             self.page_size
         } else {
-            5
+            RuntimeConfig::default().candidate_page_size as u8
         }
     }
 }

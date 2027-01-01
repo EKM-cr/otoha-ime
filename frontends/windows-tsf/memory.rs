@@ -223,6 +223,45 @@ fn guard(dir: &Path) -> io::Result<(File, Vec<u8>)> {
     Err(io::ErrorKind::WouldBlock.into())
 }
 
+// 只有用户进入自学习页才读取词条，不向界面发送应用标识。
+pub fn studio_words(
+    dir: &Path,
+    forget: Option<(&str, &str)>,
+) -> io::Result<Vec<serde_json::Value>> {
+    if !dir.join("memory.bin").try_exists()? {
+        return Ok(Vec::new());
+    }
+    let (_lock, _) = guard(dir)?;
+    let mut book = Book::load(dir)?;
+    if let Some((key, word)) = forget {
+        book.words.retain(|w| w.py != key || w.text != word);
+        book.save(dir)?;
+    }
+    Ok(book.words.iter().map(|w|serde_json::json!({
+        "pinyin_key": w.py,"word": w.text,"explicit_count":w.count,"required_count":2,
+        "stage":if w.count>=2 {"active"} else {"observing"},"origin":"explicit",
+        "updated_at":0,"created_at":0,"default_count":0,"reject_count":0,"consecutive_rejects":0,"abbr_key":""
+    })).collect())
+}
+pub fn studio_clear(dir: &Path) -> io::Result<()> {
+    use rand_core::{OsRng, RngCore};
+    use std::io::{Seek, Write};
+    fs::create_dir_all(dir)?;
+    let (mut lock, _) = guard(dir)?;
+    let mut epoch = [0u8; 16];
+    OsRng.fill_bytes(&mut epoch);
+    lock.rewind()?;
+    lock.write_all(&epoch)?;
+    lock.sync_all()?;
+    for name in ["memory.new", "memory.bin"] {
+        let path = dir.join(name);
+        if path.try_exists()? {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
 impl Memory {
     pub fn open(dir: Option<PathBuf>, learn: bool, app: &str) -> Self {
         use sha2::{Digest, Sha256};
