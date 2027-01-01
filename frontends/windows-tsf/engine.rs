@@ -1,0 +1,245 @@
+//! Windows 社区前端的进程内会话和离线推理。只使用父进程传入的匿名管道。
+//! 许可证：GPL-3.0-or-later
+use anyhow::{Result, ensure};
+use otoha_rt::{
+    composer::{ComposeLruCache, EmptyUserPhrases, run_compose},
+    config::RuntimeConfig,
+    inference::LoadedPack,
+    omp_archive::StagedModelDir,
+    pinyin::{PinyinEngine, builtin_double_pinyin_defs},
+    protocol::{ComposeRequest, VERSION},
+};
+use otoha_session::session_fsm::{
+    FsmCandidate, FsmConfig, FsmKeyCode as Key, FsmKeyEvent, SessionFsm,
+};
+use std::{
+    collections::HashMap,
+    io::{self, Read, Write},
+    path::Path,
+    time::Instant,
+};
+use zeroize::Zeroizing;
+
+struct Engine {
+    pack: LoadedPack,
+    pinyin: PinyinEngine,
+    cfg: RuntimeConfig,
+}
+
+impl Engine {
+    fn load(path: &Path) -> Result<Self> {
+        let staged = StagedModelDir::open_for_check(path)?;
+        let mut pack = LoadedPack::load(staged.path())?;
+        let pinyin = PinyinEngine::build(&pack.lexicon, builtin_double_pinyin_defs()[0].clone());
+        let mut cfg = RuntimeConfig {
+            privacy_mode: true,
+            ..Default::default()
+        };
+        cfg.sanitize();
+        pack.model.apply_runtime_config(&cfg);
+        Ok(Self { pack, pinyin, cfg })
+    }
+
+    fn compose(&mut self, fsm: &mut SessionFsm, cfg: &FsmConfig, cycle: bool) {
+        let (cycle_index, allow_hint) = fsm.prepare_compose_request(cycle, cfg);
+        let req = ComposeRequest {
+            version: VERSION,
+            request: 1,
+            session: 1,
+            raw: fsm.tail().into(),
+            full_raw: fsm.raw().into(),
+            seg_start: fsm.seg_start(),
+            confirmed: fsm.confirmed().into(),
+            scheme: Some("full_pinyin".into()),
+            cycle_index,
+            allow_hint,
+            client_config_version: 0,
+            context_before_cursor: None,
+            want_matrix: false,
+            pinned_spans: Vec::new(),
+            app: None,
+            trace_context: None,
+        };
+        let out = run_compose(
+            &req,
+            &self.cfg,
+            // 敏感控件在前端直接放行。普通输入保留神经解码，隐私模式独立禁用学习与缓存。
+            false,
+            &mut self.pack.model,
+            &self.pack.lexicon,
+            &self.pinyin,
+            &self.pack.rules,
+            &self.pack.policy,
+            &EmptyUserPhrases,
+            None,
+            &mut ComposeLruCache::new(0),
+            &mut HashMap::new(),
+            Instant::now(),
+            &|| false,
+        );
+        let candidates = out
+            .candidates
+            .into_iter()
+            .map(|c| FsmCandidate {
+                canonical_text: c.canonical_text.unwrap_or_else(|| c.text.clone()),
+                text: c.text,
+                preedit: c.preedit,
+                comment: c.comment,
+                source: c.source,
+                start: c.start,
+                end: c.end,
+                underline_bytes: c.underline_bytes,
+                ..Default::default()
+            })
+            .collect();
+        fsm.apply_compose_response(
+            out.display_preedit,
+            out.prev_syllable_cut,
+            candidates,
+            out.sentence_count,
+            false,
+            0,
+            cycle,
+            cfg,
+        );
+    }
+}
+
+// 可打印键按 ASCII 传输，非打印键占用控制区。零表示只清空会话。
+fn key(code: u8) -> Option<FsmKeyEvent> {
+    let k = match code {
+        1 => Key::Left,
+        2 => Key::Right,
+        3 => Key::Up,
+        4 => Key::Down,
+        5 => Key::PageUp,
+        6 => Key::PageDown,
+        7 => Key::Delete,
+        8 => Key::BackSpace,
+        9 => Key::Tab,
+        10 => Key::Home,
+        11 => Key::End,
+        13 => Key::Return,
+        27 => Key::Escape,
+        32 => Key::Space,
+        33..=126 => Key::Ascii,
+        _ => return None,
+    };
+    Some(FsmKeyEvent::new(
+        k,
+        if k == Key::Ascii { code } else { 0 },
+        0,
+        0,
+    ))
+}
+
+// 一个回复只有一个写入者。长度按字节计，文本为三个带长度的 UTF-16LE 字段。
+fn frame(s: &SessionFsm, consumed: bool) -> Result<Zeroizing<Vec<u8>>> {
+    let mut panel = Zeroizing::new(String::new());
+    let mut preedit = Zeroizing::new(String::new());
+    if s.is_composing() {
+        preedit.push_str(s.confirmed());
+        let cursor = s.cursor().saturating_sub(s.seg_start()).min(s.tail().len());
+        let (left, right) = s.tail().split_at(cursor);
+        preedit.push_str(left);
+        preedit.push('│');
+        preedit.push_str(right);
+        for (i, c) in s
+            .candidates()
+            .iter()
+            .skip(s.current_page() * s.page_size())
+            .take(s.page_size())
+            .enumerate()
+        {
+            if i != 0 {
+                panel.push('\n');
+            }
+            panel.push(if i == s.page_offset() { '▶' } else { '　' });
+            panel.push(char::from(b'1' + i as u8));
+            panel.push(' ');
+            panel.push_str(&c.text);
+        }
+    }
+    let mut buf = Zeroizing::new(vec![0, 0, u8::from(consumed)]);
+    for text in [&s.last_commit().commit_text, &*preedit, &*panel] {
+        let len = u16::try_from(text.encode_utf16().count())?;
+        buf.extend(len.to_le_bytes());
+        buf.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    }
+    ensure!(buf.len() <= 32768, "输出超长");
+    let n = (buf.len() - 2) as u16;
+    buf[..2].copy_from_slice(&n.to_le_bytes());
+    Ok(buf)
+}
+
+fn serve(mut engine: Engine, mut input: impl Read, mut output: impl Write) -> Result<()> {
+    let mut session = SessionFsm::new();
+    let cfg = FsmConfig {
+        tools_calculator: false,
+        tools_unicode: false,
+        ..Default::default()
+    };
+    output.write_all(b"OTS1")?;
+    output.flush()?;
+    let mut code = [0];
+    while input.read(&mut code)? == 1 {
+        let consumed = if let Some(ev) = key(code[0]) {
+            if session.raw().len() >= 256 && (code[0].is_ascii_lowercase() || code[0] == b'\'') {
+                // 编码已满时保留待选内容，仍允许退格、撤销与选词。
+                true
+            } else {
+                let action = session.on_key(ev, &cfg);
+                if action.need_compose {
+                    engine.compose(&mut session, &cfg, action.is_cycle_or_hint);
+                }
+                action.consumed
+            }
+        } else {
+            session.clear_privacy_and_quotes();
+            false
+        };
+        if !session.is_composing() {
+            engine.pack.model.clear_all_context_caches();
+        }
+        output.write_all(&frame(&session, consumed)?)?;
+        output.flush()?;
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let path = std::env::current_exe()?.with_file_name("model.omp");
+    let engine = Engine::load(&path)?;
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check")) {
+        return Ok(());
+    }
+    serve(engine, io::stdin().lock(), io::stdout().lock())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_and_empty_frame() {
+        assert!(key(0).is_none() && key(255).is_none());
+        assert_eq!(key(8).unwrap().key, Key::BackSpace);
+        assert_eq!(key(b'n').unwrap().ascii_ch, b'n');
+        assert_eq!(key(32).unwrap().key, Key::Space);
+        assert_eq!(
+            &**frame(&SessionFsm::new(), false).unwrap(),
+            &[7, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn privacy_reset_clears_preedit_and_commit() {
+        let mut fsm = SessionFsm::new();
+        for k in [b'n', b'i', 13, b'h'] {
+            fsm.on_key(key(k).unwrap(), &FsmConfig::default());
+        }
+        assert!(fsm.is_composing());
+        fsm.clear_privacy_and_quotes();
+        assert_eq!(frame(&fsm, false).unwrap().len(), 9);
+    }
+}

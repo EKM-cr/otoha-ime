@@ -1,0 +1,82 @@
+# 音羽 Windows x64 社区前端
+
+实验性适配，面向 Windows 10/11 x64 传统桌面应用。独立于历史小狼毫前端，不进入官方发布流程。推荐先用双栏试打程序。它不需要管理员权限，也不会注册或切换系统输入法。
+
+## 构建与试打
+
+需要 x64 MSVC、Windows 10/11 SDK、CMake 3.22 以上、Rust 稳定版 MSVC 工具链和 PowerShell。请使用与所装 Visual Studio 兼容的 CMake 版本。模型由使用者从可信渠道获取并核对发布方摘要，使用带内置词库的 [OMP v2.0](../../docs/MODEL_STANDARD_V2.md)。训练断点不能直接加载。
+
+在仓库根目录执行以下命令。此例使用已下载的 Flash 1217，可参考 [安装脚本](../../tools/install.sh) 核对模型文件名和 SHA-256。
+
+```powershell
+$model = Join-Path $HOME 'Downloads\otoha-v2-flash-1217-w4dec-i8.omp'
+Get-FileHash -LiteralPath $model -Algorithm SHA256
+.\frontends\windows-tsf\build.ps1 -Model $model
+& .\target\windows-tsf\Release\otoha-preview.exe
+```
+
+脚本支持 `-BuildDir` 和 `-Generator`，例如 `-Generator "Visual Studio 17 2022"`。请使用独立构建目录。每次构建都会更新该目录下的引擎和 `Release\model.omp`，构建前请关闭试打程序。脚本不会下载模型。首次构建可能需要 Cargo 下载锁文件列出的依赖。
+
+左栏使用音羽，右栏使用当前系统输入法。建议在右栏按 Win + 空格切换输入法，再在两栏输入相同的连续全拼，比较首选、改错和候选翻页。
+
+| 操作 | 按键 |
+| --- | --- |
+| 输入拼音 | 小写字母、隔音符 |
+| 选择候选 | 空格、数字 1–5 |
+| 选择和翻页 | 方向键、Page Up / Page Down |
+| 整句轮换 | 组句中按 Tab |
+| 提交原文、取消、修改 | Enter、Esc、Backspace |
+| 英文透传 | Caps Lock 开启时 |
+
+## 实现范围
+
+- `otoha-preview.exe` 是并排试打窗口。`otoha-tsf.dll` 实现 TSF 文字服务，通过编辑会话把确认的文字插入选区。预编辑和候选在单独的浮窗内显示。两者共用按键映射和离线引擎。
+- `otoha-tsf-engine.exe` 用 Cargo 示例目标复用工作区锁文件，调用 `otoha-session` 和 `otoha-rt`。标准输入和输出使用仅供父子进程使用的匿名管道，不监听端口。每条请求为一个按键代码，回复带长度、消费标志、上屏文本、预编辑及候选。引擎随管道关闭退出。
+- 引擎只加载同目录的 `model.omp`，启用隐私模式，不读宿主正文，不持久化输入，不启用学习、统计、规则包、外部词库或跨句前文。此版本的手感、分数与使用前文的完整桌面版可能有差异。
+- TSF 在首次使用时启动子进程，线程失焦或服务停用时关闭它。启动与推理同步等待并设有超时，冷启动可能有延迟。拒绝安全桌面标志及仅允许 UIElement 的环境，遇到宿主标记的密码、PIN、私密控件和只读区域时放行。未正确声明输入范围的控件需要单独验证。
+- 仅覆盖 x64 桌面应用，尚无 x86、ARM64、应用容器、触摸键盘、云同步、设置中心、安装器和签名。暂不支持内嵌式预编辑、光标外部变化同步及完整的多屏缩放。测试版请勿用于敏感输入。
+
+## 可选的 TSF 集成验证
+
+仅供在可恢复的 Windows 测试环境中验证。下面的步骤会写入机器级 COM 和 TSF 注册信息。注册前请把同一构建的 `otoha-tsf.dll`、`otoha-tsf-engine.exe`、`model.omp` 复制到管理员管理且普通用户不可写的独立目录，如 `C:\Program Files\OtohaTSF`。不要从下载目录、共享目录、工作区或用户可写目录注册 DLL。
+
+在管理员 x64 PowerShell 中单独执行注册命令。注册默认不强制启用或设为默认输入法。
+
+```powershell
+$dll = Join-Path $env:ProgramFiles 'OtohaTSF\otoha-tsf.dll'
+& "$env:SystemRoot\System32\regsvr32.exe" $dll
+```
+
+在 Windows 语言设置的中文（简体）键盘中添加「音羽全拼 (Otoha)」，重启测试应用，必要时注销再登录。依次在记事本、浏览器文本框和编辑器验证以下行为。
+
+1. 用 Win + 空格切换，输入 `nihao` 和长句，确认选区替换、空格、数字选词和退格。
+2. 确认快捷键正常。输入未完成时切换窗口或控件，候选应关闭，返回后无旧输入。
+3. 用虚构样例检查密码框、只读控件不显示候选。检查候选窗在屏幕边缘和不同缩放比例下的位置。
+4. 切回其他输入法，从语言设置移除音羽键盘，关闭用过它的应用。执行以下注销命令，确认成功后再移除文件。
+
+```powershell
+$dll = Join-Path $env:ProgramFiles 'OtohaTSF\otoha-tsf.dll'
+& "$env:SystemRoot\System32\regsvr32.exe" /u $dll
+```
+
+## 自动验证
+
+```powershell
+cargo test --locked --release -p otoha-rt --example otoha-tsf-engine
+cargo clippy --locked --release -p otoha-rt --example otoha-tsf-engine --no-deps -- -D warnings
+ctest --test-dir target/windows-tsf -C Release --output-on-failure
+```
+
+构建脚本已执行模型检查和 CTest。离线测试以支持常用简体词语和长句的 Flash 1217 为基准。窗口测试只向本进程的隐藏控件投递合成消息。COM 测试检查工厂、线程管理器、拒绝订阅后的清理，并用模拟宿主检查正常订阅与释放。测试不调用系统注册函数，不能替代注册后的手工验证。
+
+### 注册后的可选测试
+
+在可交互的 Windows x64 桌面安装并启用音羽后，关闭大写锁定并松开修饰键，执行以下命令。测试使用系统注册的 DLL，更新构建目录不会自动更新系统安装。已经加载旧 DLL 的应用需要完全退出再打开。
+
+```powershell
+cmake -S frontends/windows-tsf -B target/windows-tsf -DOTOHA_TEST_INSTALLED_TSF=ON
+cmake --build target/windows-tsf --config Release --target otoha-installed-test
+ctest --test-dir target/windows-tsf -C Release -R tsf-installed --output-on-failure
+```
+
+测试只在本进程激活音羽，通过系统按键管理器向自己的 RichEdit 传入两组固定拼音及空格，确认得到“你好你好”，再检查密码和只读状态下音羽是否放行。候选窗可能短暂显示。用 `-DOTOHA_TEST_INSTALLED_TSF=OFF` 重新配置可关闭此项。

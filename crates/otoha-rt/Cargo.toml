@@ -28,3 +28,11 @@ ruzstd = "0.8"
 regex = "1"
 rhai = { version = "1", features = ["sync", "serde", "no_time"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
+
+[dev-dependencies]
+otoha-session = { path = "../otoha-session" }
+
+# 社区前端独立构建，沿用工作区锁文件，不改变推理库的运行时依赖。
+[[example]]
+name = "otoha-tsf-engine"
+path = "../../frontends/windows-tsf/engine.rs"

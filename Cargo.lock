@@ -3372,6 +3372,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "otoha-protocol",
+ "otoha-session",
  "pulp",
  "rand_core 0.6.4",
  "rayon",

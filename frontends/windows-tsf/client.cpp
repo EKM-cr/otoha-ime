@@ -1,0 +1,235 @@
+// 许可证：GPL-3.0-or-later
+#include "client.h"
+
+#include <array>
+#include <cstring>
+#include <vector>
+
+namespace otoha {
+BYTE mapKey(WPARAM key, bool composing, bool shift, bool bypass) {
+  if (bypass) return 0;
+  if (shift) {
+    switch (key) {
+      case '1':
+        return '!';
+      case VK_OEM_1:
+        return ':';
+      case VK_OEM_2:
+        return '?';
+      case VK_OEM_7:
+        return '"';
+      default:
+        return 0;
+    }
+  }
+  if (key >= 'A' && key <= 'Z') return static_cast<BYTE>(key - 'A' + 'a');
+  switch (key) {
+    case VK_OEM_COMMA:
+      return ',';
+    case VK_OEM_PERIOD:
+      return '.';
+    case VK_OEM_1:
+      return ';';
+    case VK_OEM_7:
+      return '\'';
+  }
+  if (!composing) return 0;
+  if (key >= '1' && key <= '9') return static_cast<BYTE>(key);
+  if (key >= VK_NUMPAD1 && key <= VK_NUMPAD9)
+    return static_cast<BYTE>(key - VK_NUMPAD1 + '1');
+  switch (key) {
+    case VK_LEFT:
+      return 1;
+    case VK_RIGHT:
+      return 2;
+    case VK_UP:
+      return 3;
+    case VK_DOWN:
+      return 4;
+    case VK_PRIOR:
+      return 5;
+    case VK_NEXT:
+      return 6;
+    case VK_DELETE:
+      return 7;
+    case VK_BACK:
+    case VK_TAB:
+    case VK_RETURN:
+    case VK_ESCAPE:
+    case VK_SPACE:
+      return static_cast<BYTE>(key);
+    case VK_HOME:
+      return 10;
+    case VK_END:
+      return 11;
+    case VK_OEM_MINUS:
+      return '-';
+    case VK_OEM_PLUS:
+      return '=';
+    default:
+      return 0;
+  }
+}
+
+BYTE translateKey(WPARAM key, bool composing) {
+  auto down = [](int vk) { return (GetKeyState(vk) & 0x8000) != 0; };
+  return mapKey(key, composing, down(VK_SHIFT),
+                down(VK_CONTROL) || down(VK_MENU) || down(VK_LWIN) ||
+                    down(VK_RWIN) || (GetKeyState(VK_CAPITAL) & 1));
+}
+
+std::wstring modulePath(HMODULE module) {
+  std::wstring path(32768, L'\0');
+  const DWORD n =
+      GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
+  if (!n || n >= path.size()) return {};
+  path.resize(n);
+  return path;
+}
+
+namespace {
+struct Handle {
+  HANDLE value = nullptr;
+  ~Handle() {
+    if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value);
+  }
+};
+}  // namespace
+bool Engine::start(HMODULE module) {
+  if (process_) return true;
+  auto path = modulePath(module);
+  if (path.empty()) return false;
+  auto dir = path.substr(0, path.find_last_of(L'\\'));
+  auto exe = dir + L"\\otoha-tsf-engine.exe";
+  SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+  Handle request, reply, sink;
+  sink.value =
+      CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                  &sa, OPEN_EXISTING, 0, nullptr);
+  if (sink.value == INVALID_HANDLE_VALUE ||
+      !CreatePipe(&request.value, &input_, &sa, 4096) ||
+      !CreatePipe(&output_, &reply.value, &sa, 65536) ||
+      !SetHandleInformation(input_, HANDLE_FLAG_INHERIT, 0) ||
+      !SetHandleInformation(output_, HANDLE_FLAG_INHERIT, 0))
+    return fail();
+
+  // 宿主可能同时持有其他可继承句柄，只允许传递这三个标准流。
+  HANDLE handles[] = {request.value, reply.value, sink.value};
+  SIZE_T size = 0;
+  InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+  if (!size) return fail();
+  std::vector<BYTE> buffer(size);
+  STARTUPINFOEXW si{};
+  si.StartupInfo.cb = sizeof(si);
+  si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  si.StartupInfo.hStdInput = request.value;
+  si.StartupInfo.hStdOutput = reply.value;
+  si.StartupInfo.hStdError = sink.value;
+  si.lpAttributeList =
+      reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer.data());
+  if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size))
+    return fail();
+  PROCESS_INFORMATION pi{};
+  bool ok = UpdateProcThreadAttribute(
+                si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                handles, sizeof(handles), nullptr, nullptr) &&
+            CreateProcessW(exe.c_str(), nullptr, nullptr, nullptr, TRUE,
+                           EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+                           nullptr, dir.c_str(), &si.StartupInfo, &pi);
+  DeleteProcThreadAttributeList(si.lpAttributeList);
+  if (!ok) return fail();
+  CloseHandle(pi.hThread);
+  process_ = pi.hProcess;
+  return true;
+}
+
+void Engine::close() {
+  // 写端关闭后子进程读到文件尾并释放模型，宿主线程无需等待退出。
+  if (input_) CloseHandle(input_);
+  if (output_) CloseHandle(output_);
+  if (process_) CloseHandle(process_);
+  process_ = input_ = output_ = nullptr;
+  initialized_ = composing_ = false;
+}
+bool Engine::fail() {
+  close();
+  return false;
+}
+
+bool Engine::read(void* dst, DWORD length, DWORD timeout) {
+  const ULONGLONG start = GetTickCount64();
+  DWORD avail = 0;
+  Handle timer;
+  for (;;) {
+    if (!PeekNamedPipe(output_, nullptr, 0, nullptr, &avail, nullptr))
+      return false;
+    if (avail >= length) break;
+    if (GetTickCount64() - start >= timeout) return false;
+    // 避免为一个输入法更改宿主的全局定时器分辨率。
+    if (!timer.value) {
+      timer.value = CreateWaitableTimerExW(
+          nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+          TIMER_MODIFY_STATE | SYNCHRONIZE);
+    }
+    LARGE_INTEGER due{};
+    due.QuadPart = -10000;
+    if (timer.value &&
+        SetWaitableTimer(timer.value, &due, 0, nullptr, nullptr, FALSE)) {
+      HANDLE wait[] = {process_, timer.value};
+      if (WaitForMultipleObjects(2, wait, FALSE, timeout) != WAIT_OBJECT_0 + 1)
+        return false;
+    } else if (WaitForSingleObject(process_, 1) != WAIT_TIMEOUT)
+      return false;
+  }
+  DWORD got = 0;
+  return ReadFile(output_, dst, length, &got, nullptr) && got == length;
+}
+
+bool Engine::ready(DWORD timeout) {
+  if (initialized_) return true;
+  char magic[4];
+  if (!process_ || !read(magic, 4, timeout) || memcmp(magic, "OTS1", 4) != 0)
+    return fail();
+  initialized_ = true;
+  return true;
+}
+
+bool Engine::send(BYTE code, Result& reply) {
+  reply = {};
+  DWORD sent = 0;
+  WORD n = 0;
+  if (!ready(750) || !WriteFile(input_, &code, 1, &sent, nullptr) ||
+      sent != 1 || !read(&n, 2, 350) || n < 7 || n > 32766)
+    return fail();
+  struct Frame {
+    std::array<BYTE, 32768> bytes;
+    ~Frame() { SecureZeroMemory(bytes.data(), bytes.size()); }
+  } data;
+  if (!read(data.bytes.data(), n, 100)) return fail();
+  size_t pos = 1;
+  for (auto* field : {&reply.commit, &reply.preedit, &reply.candidates}) {
+    if (pos + 2 > n) return fail();
+    WORD len = 0;
+    memcpy(&len, &data.bytes[pos], 2);
+    pos += 2;
+    size_t size = sizeof(wchar_t) * len;
+    if (pos + size > n) return fail();
+    field->resize(len);
+    memcpy(field->data(), &data.bytes[pos], size);
+    pos += size;
+  }
+  if (pos != n) return fail();
+  reply.consumed = data.bytes[0] != 0;
+  composing_ = !reply.preedit.empty();
+  return true;
+}
+void Engine::reset() noexcept {
+  if (!initialized_) return;
+  try {
+    Result unused;
+    send(0, unused);
+  } catch (...) {
+    close();
+  }
+}
+}  // namespace otoha

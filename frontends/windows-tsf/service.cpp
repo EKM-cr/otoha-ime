@@ -1,0 +1,455 @@
+// Windows 桌面文字服务。预编辑只在候选窗显示，上屏才写入宿主选区。
+// 许可证：GPL-3.0-or-later
+#include "client.h"
+#include <msctf.h>
+#include <initguid.h>
+#include <inputscope.h>
+#include <wrl/client.h>
+#include <algorithm>
+#include <atomic>
+#include <new>
+#include "identity.h"
+
+namespace {
+using Microsoft::WRL::ComPtr;
+using namespace otoha;
+std::atomic<long> live{0};
+HMODULE module{};
+
+struct Counted {
+  Counted() { ++live; }
+  virtual ~Counted() { --live; }
+  ULONG retain() { return ++refs; }
+  ULONG release() {
+    ULONG count = --refs;
+    if (!count) delete this;
+    return count;
+  }
+
+ private:
+  std::atomic<ULONG> refs{1};
+};
+
+bool disabled(ITfContext* ctx) {
+  TF_STATUS status{};
+  if (!ctx || FAILED(ctx->GetStatus(&status)) ||
+      (status.dwDynamicFlags & TS_SD_READONLY))
+    return true;
+  ComPtr<ITfCompartmentMgr> compartments;
+  if (FAILED(ctx->QueryInterface(IID_PPV_ARGS(&compartments)))) return true;
+  for (auto guid :
+       {GUID_COMPARTMENT_KEYBOARD_DISABLED, GUID_COMPARTMENT_EMPTYCONTEXT}) {
+    ComPtr<ITfCompartment> c;
+    VARIANT v{};
+    if (SUCCEEDED(compartments->GetCompartment(guid, &c)) && c &&
+        SUCCEEDED(c->GetValue(&v))) {
+      bool off = v.vt == VT_I4 && v.lVal != 0;
+      VariantClear(&v);
+      if (off) return true;
+    }
+  }
+  return false;
+}
+
+bool nativeEdit(HWND hwnd) {
+  wchar_t cls[64]{};
+  return hwnd && GetClassNameW(hwnd, cls, 64) &&
+         (!_wcsicmp(cls, L"Edit") || !_wcsnicmp(cls, L"RichEdit", 8));
+}
+
+bool passwordEdit(HWND hwnd) {
+  return nativeEdit(hwnd) &&
+         ((GetWindowLongPtrW(hwnd, GWL_STYLE) & ES_PASSWORD) ||
+          (GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId() &&
+           SendMessageW(hwnd, EM_GETPASSWORDCHAR, 0, 0)));
+}
+
+bool sensitive(ITfContext* ctx, TfEditCookie cookie, ITfRange* range,
+               HWND hwnd) {
+  HWND focus = GetFocus();
+  if (passwordEdit(hwnd) || (focus != hwnd && passwordEdit(focus))) return true;
+  ComPtr<ITfReadOnlyProperty> prop;
+  if (FAILED(ctx->GetAppProperty(GUID_PROP_INPUTSCOPE, &prop)) || !prop)
+    return true;
+  VARIANT v{};
+  HRESULT hr = prop->GetValue(cookie, range, &v);
+  // 系统 RichEdit 未设置输入范围时会返回 E_FAIL 和空值。
+  // 仅对已核实的焦点编辑框容许此情况，其他查询错误仍拒绝。
+  if (hr == E_FAIL && v.vt == VT_EMPTY && hwnd == focus && nativeEdit(hwnd))
+    return false;
+  bool reject =
+      FAILED(hr) || (v.vt != VT_EMPTY && (v.vt != VT_UNKNOWN || !v.punkVal));
+  if (v.vt == VT_UNKNOWN && v.punkVal) {
+    ComPtr<ITfInputScope> scope;
+    InputScope* list = nullptr;
+    UINT count = 0;
+    if (FAILED(v.punkVal->QueryInterface(IID_PPV_ARGS(&scope))) ||
+        FAILED(scope->GetInputScopes(&list, &count)) || (count && !list)) {
+      reject = true;
+    } else {
+      for (UINT i = 0; i < count; ++i) {
+        switch (list[i]) {
+          case IS_PRIVATE:
+          case IS_PASSWORD:
+          case IS_NUMERIC_PASSWORD:
+          case IS_NUMERIC_PIN:
+          case IS_ALPHANUMERIC_PIN:
+          case IS_ALPHANUMERIC_PIN_SET:
+            reject = true;
+        }
+      }
+    }
+    CoTaskMemFree(list);
+  }
+  VariantClear(&v);
+  return reject;
+}
+
+// 同步读写会话均不读取宿主正文。推理在两次编辑锁之间完成。
+class Edit final : public ITfEditSession, public Counted {
+ public:
+  Edit(ITfContext* ctx, const std::wstring& text) : ctx_(ctx), text_(text) {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** p) override {
+    if (!p) return E_POINTER;
+    *p = nullptr;
+    if (iid != IID_IUnknown && iid != __uuidof(ITfEditSession))
+      return E_NOINTERFACE;
+    *p = static_cast<ITfEditSession*>(this);
+    AddRef();
+    return S_OK;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return retain(); }
+  ULONG STDMETHODCALLTYPE Release() override { return release(); }
+  HRESULT STDMETHODCALLTYPE DoEditSession(TfEditCookie cookie) override {
+    TF_SELECTION selection{};
+    ULONG n = 0;
+    if (FAILED(ctx_->GetSelection(cookie, TF_DEFAULT_SELECTION, 1, &selection,
+                                  &n)) ||
+        n != 1)
+      return E_FAIL;
+    ComPtr<ITfRange> range;
+    range.Attach(selection.range);
+    ComPtr<ITfContextView> view;
+    HWND hwnd = nullptr;
+    if (SUCCEEDED(ctx_->GetActiveView(&view)) && view) view->GetWnd(&hwnd);
+    if (!range || sensitive(ctx_.Get(), cookie, range.Get(), hwnd))
+      return E_ACCESSDENIED;
+    if (!text_.empty()) {
+      ComPtr<ITfInsertAtSelection> insert;
+      HRESULT hr = ctx_.As(&insert);
+      if (FAILED(hr)) return hr;
+      // RichEdit 会拒绝 TF_IAS_NOQUERY 配合空输出指针的写法。
+      ComPtr<ITfRange> written;
+      hr = insert->InsertTextAtSelection(
+          cookie, 0, text_.data(), static_cast<LONG>(text_.size()), &written);
+      if (hr != S_OK) return hr;
+      // 已写入后即使无法移动光标，也不能让宿主再处理一次提交键。
+      if (written && SUCCEEDED(written->Collapse(cookie, TF_ANCHOR_END))) {
+        TF_SELECTION caret{written.Get(), {TF_AE_NONE, FALSE}};
+        ctx_->SetSelection(cookie, 1, &caret);
+      }
+      return S_OK;
+    }
+    BOOL clipped = FALSE;
+    if (view) {
+      located =
+          SUCCEEDED(view->GetTextExt(cookie, range.Get(), &rect, &clipped)) &&
+          !clipped;
+    }
+    return S_OK;
+  }
+  bool located = false;
+  RECT rect{};
+
+ private:
+  ComPtr<ITfContext> ctx_;
+  std::wstring text_;
+};
+
+bool edit(ITfContext* ctx, TfClientId id, const std::wstring& text,
+          RECT& rect) {
+  ComPtr<Edit> task;
+  task.Attach(new (std::nothrow) Edit(ctx, text));
+  if (!task) return false;
+  HRESULT result = E_FAIL;
+  DWORD flags = TF_ES_SYNC | (text.empty() ? TF_ES_READ : TF_ES_READWRITE);
+  if (FAILED(ctx->RequestEditSession(id, task.Get(), flags, &result)) ||
+      result != S_OK)
+    return false;
+  if (task->located) rect = task->rect;
+  return true;
+}
+
+class Popup {
+  HWND hwnd_{};
+  HFONT font_{};
+
+ public:
+  ~Popup() { hide(); }
+  void hide() {
+    if (hwnd_) DestroyWindow(hwnd_);
+    if (font_) DeleteObject(font_);
+    hwnd_ = nullptr;
+    font_ = nullptr;
+  }
+  bool show(const Result& r, RECT caret) {
+    if (r.preedit.empty()) {
+      hide();
+      return true;
+    }
+    if (!hwnd_) {
+      hwnd_ = CreateWindowExW(
+          WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, L"STATIC",
+          nullptr, WS_POPUP | WS_DISABLED | WS_BORDER | SS_LEFT | SS_NOPREFIX,
+          0, 0, 0, 0, nullptr, nullptr, module, nullptr);
+      if (!hwnd_) return false;
+      font_ = CreateFontW(-MulDiv(17, GetDpiForWindow(hwnd_), 96), 0, 0, 0,
+                          FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0,
+                          CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
+      SendMessageW(hwnd_, WM_SETFONT, (WPARAM)font_, FALSE);
+    }
+    auto text = r.preedit + L"\n" + r.candidates;
+    MONITORINFO info{sizeof(info)};
+    if (!GetMonitorInfoW(MonitorFromRect(&caret, MONITOR_DEFAULTTONEAREST),
+                         &info))
+      return false;
+    const RECT& wa = info.rcWork;
+    HDC dc = GetDC(hwnd_);
+    if (!dc) return false;
+    auto old = SelectObject(dc, font_);
+    RECT box{};
+    DrawTextW(dc, text.c_str(), -1, &box, DT_CALCRECT | DT_NOPREFIX);
+    LONG width = std::min(std::max(190L, box.right + 24), wa.right - wa.left);
+    box = {0, 0, width - 6, 0};
+    DrawTextW(dc, text.c_str(), -1, &box,
+              DT_CALCRECT | DT_NOPREFIX | DT_WORDBREAK);
+    SelectObject(dc, old);
+    ReleaseDC(hwnd_, dc);
+    LONG height = std::min(box.bottom + 10, wa.bottom - wa.top);
+    LONG x = std::clamp(caret.left, wa.left, wa.right - width);
+    LONG y = caret.bottom + 4;
+    if (y + height > wa.bottom) y = std::max(wa.top, caret.top - height - 4);
+    SetWindowTextW(hwnd_, text.c_str());
+    return SetWindowPos(hwnd_, HWND_TOPMOST, x, y, width, height,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW) != 0;
+  }
+};
+
+class Service final : public ITfTextInputProcessorEx,
+                      public ITfKeyEventSink,
+                      public ITfThreadMgrEventSink,
+                      public ITfThreadFocusSink,
+                      public Counted {
+  ComPtr<ITfKeystrokeMgr> keys_;
+  ComPtr<ITfSource> events_;
+  TfClientId id_ = TF_CLIENTID_NULL;
+  DWORD cookie_ = TF_INVALID_COOKIE;
+  DWORD focusCookie_ = TF_INVALID_COOKIE;
+  Engine engine_;
+  Popup popup_;
+  void reset() {
+    popup_.hide();
+    engine_.reset();
+  }
+
+ public:
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** p) override {
+    if (!p) return E_POINTER;
+    *p = nullptr;
+    if (iid == IID_IUnknown || iid == __uuidof(ITfTextInputProcessor) ||
+        iid == __uuidof(ITfTextInputProcessorEx))
+      *p = static_cast<ITfTextInputProcessorEx*>(this);
+    else if (iid == __uuidof(ITfKeyEventSink))
+      *p = static_cast<ITfKeyEventSink*>(this);
+    else if (iid == __uuidof(ITfThreadMgrEventSink))
+      *p = static_cast<ITfThreadMgrEventSink*>(this);
+    else if (iid == __uuidof(ITfThreadFocusSink))
+      *p = static_cast<ITfThreadFocusSink*>(this);
+    else
+      return E_NOINTERFACE;
+    AddRef();
+    return S_OK;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return retain(); }
+  ULONG STDMETHODCALLTYPE Release() override { return release(); }
+  HRESULT STDMETHODCALLTYPE Activate(ITfThreadMgr* mgr,
+                                     TfClientId id) override {
+    return ActivateEx(mgr, id, 0);
+  }
+  HRESULT STDMETHODCALLTYPE ActivateEx(ITfThreadMgr* mgr, TfClientId id,
+                                       DWORD flags) override {
+    if (!mgr || keys_) return E_INVALIDARG;
+    if (flags & (TF_TMAE_SECUREMODE | TF_TMAE_UIELEMENTENABLEDONLY))
+      return E_ACCESSDENIED;
+    ComPtr<ITfKeystrokeMgr> keys;
+    ComPtr<ITfSource> events;
+    if (FAILED(mgr->QueryInterface(IID_PPV_ARGS(&keys))) ||
+        FAILED(mgr->QueryInterface(IID_PPV_ARGS(&events))))
+      return E_NOINTERFACE;
+    HRESULT hr =
+        events->AdviseSink(__uuidof(ITfThreadMgrEventSink),
+                           static_cast<ITfThreadMgrEventSink*>(this), &cookie_);
+    if (FAILED(hr)) return hr;
+    hr = events->AdviseSink(__uuidof(ITfThreadFocusSink),
+                            static_cast<ITfThreadFocusSink*>(this),
+                            &focusCookie_);
+    if (FAILED(hr)) {
+      events->UnadviseSink(cookie_);
+      return hr;
+    }
+    hr = keys->AdviseKeyEventSink(id, this, TRUE);
+    if (FAILED(hr)) {
+      events->UnadviseSink(focusCookie_);
+      events->UnadviseSink(cookie_);
+      return hr;
+    }
+    id_ = id;
+    keys_ = keys;
+    events_ = events;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE Deactivate() override {
+    if (keys_) keys_->UnadviseKeyEventSink(id_);
+    if (events_) {
+      events_->UnadviseSink(focusCookie_);
+      events_->UnadviseSink(cookie_);
+    }
+    keys_.Reset();
+    events_.Reset();
+    popup_.hide();
+    engine_.close();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE OnInitDocumentMgr(ITfDocumentMgr*) override {
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE OnUninitDocumentMgr(ITfDocumentMgr*) override {
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE OnSetFocus(ITfDocumentMgr*,
+                                       ITfDocumentMgr*) override {
+    reset();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE OnPushContext(ITfContext*) override {
+    reset();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE OnPopContext(ITfContext*) override {
+    reset();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE OnSetFocus(BOOL focus) override {
+    if (!focus) reset();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE OnSetThreadFocus() override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE OnKillThreadFocus() override {
+    popup_.hide();
+    engine_.close();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE OnTestKeyDown(ITfContext* ctx, WPARAM w, LPARAM,
+                                          BOOL* eat) override {
+    if (!eat) return E_POINTER;
+    *eat = translateKey(w, engine_.composing()) != 0 && !disabled(ctx);
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE OnKeyDown(ITfContext* ctx, WPARAM w, LPARAM,
+                                      BOOL* eat) override {
+    if (!eat) return E_POINTER;
+    *eat = FALSE;
+    try {
+      BYTE code = translateKey(w, engine_.composing());
+      POINT pt{};
+      GetCursorPos(&pt);
+      RECT rect{pt.x, pt.y, pt.x, pt.y};
+      if (!code || disabled(ctx) || !edit(ctx, id_, {}, rect)) {
+        reset();
+        return S_OK;
+      }
+      Result out;
+      if (!engine_.start(module) || !engine_.send(code, out)) {
+        reset();
+        return S_OK;
+      }
+      if (!out.commit.empty() && !edit(ctx, id_, out.commit, rect)) {
+        reset();
+        return S_OK;
+      }
+      if (!popup_.show(out, rect)) {
+        reset();
+        if (out.commit.empty()) return S_OK;
+      }
+      *eat = out.consumed;
+    } catch (...) {
+      engine_.close();
+      popup_.hide();
+    }
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE OnTestKeyUp(ITfContext*, WPARAM, LPARAM,
+                                        BOOL* eat) override {
+    if (!eat) return E_POINTER;
+    *eat = FALSE;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE OnKeyUp(ITfContext* ctx, WPARAM w, LPARAM l,
+                                    BOOL* eat) override {
+    return OnTestKeyUp(ctx, w, l, eat);
+  }
+  HRESULT STDMETHODCALLTYPE OnPreservedKey(ITfContext*, REFGUID,
+                                           BOOL* eat) override {
+    if (!eat) return E_POINTER;
+    *eat = FALSE;
+    return S_OK;
+  }
+};
+
+class Factory final : public IClassFactory, public Counted {
+ public:
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** p) override {
+    if (!p) return E_POINTER;
+    *p = nullptr;
+    if (iid != IID_IUnknown && iid != IID_IClassFactory) return E_NOINTERFACE;
+    *p = static_cast<IClassFactory*>(this);
+    AddRef();
+    return S_OK;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return retain(); }
+  ULONG STDMETHODCALLTYPE Release() override { return release(); }
+  HRESULT STDMETHODCALLTYPE CreateInstance(IUnknown* outer, REFIID iid,
+                                           void** p) override {
+    if (!p) return E_POINTER;
+    *p = nullptr;
+    if (outer) return CLASS_E_NOAGGREGATION;
+    auto* s = new (std::nothrow) Service();
+    if (!s) return E_OUTOFMEMORY;
+    auto hr = s->QueryInterface(iid, p);
+    s->Release();
+    return hr;
+  }
+  HRESULT STDMETHODCALLTYPE LockServer(BOOL lock) override {
+    if (lock)
+      ++live;
+    else
+      --live;
+    return S_OK;
+  }
+};
+}  // namespace
+BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, void*) {
+  if (reason == DLL_PROCESS_ATTACH) module = inst;
+  return TRUE;
+}
+STDAPI DllCanUnloadNow() { return live == 0 ? S_OK : S_FALSE; }
+STDAPI DllGetClassObject(REFCLSID cls, REFIID iid, void** p) {
+  if (!p) return E_POINTER;
+  *p = nullptr;
+  if (cls != otoha::serviceId) return CLASS_E_CLASSNOTAVAILABLE;
+  auto* factory = new (std::nothrow) Factory();
+  if (!factory) return E_OUTOFMEMORY;
+  auto hr = factory->QueryInterface(iid, p);
+  factory->Release();
+  return hr;
+}

@@ -1,0 +1,107 @@
+// 使用系统注册的音羽，只向本进程的 RichEdit 发送固定测试键。
+// 许可证：GPL-3.0-or-later
+#include "identity.h"
+#include <msctf.h>
+#include <richedit.h>
+#include <wrl/client.h>
+#include <cstdio>
+#include <string_view>
+
+namespace {
+using Microsoft::WRL::ComPtr;
+using namespace otoha;
+
+void pump() {
+  MSG msg{};
+  while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+  }
+  Sleep(5);
+}
+
+bool test(ITfThreadMgr* mgr, HWND field) {
+  ComPtr<ITfInputProcessorProfileMgr> profiles;
+  ComPtr<ITfKeystrokeMgr> keys;
+  if (FAILED(CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr,
+                              CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&profiles))) ||
+      FAILED(mgr->QueryInterface(IID_PPV_ARGS(&keys))))
+    return false;
+  SendMessageW(field, EM_SETEDITSTYLE, SES_USECTF, SES_USECTF);
+  SetFocus(field);
+  pump();
+  if (FAILED(profiles->ActivateProfile(TF_PROFILETYPE_INPUTPROCESSOR, language,
+                                       serviceId, profileId, nullptr,
+                                       TF_IPPMF_FORPROCESS)))
+    return false;
+  auto ready = [&] {
+    CLSID tip{};
+    ComPtr<ITfDocumentMgr> doc;
+    ComPtr<ITfContext> ctx;
+    return GetFocus() == field && keys->GetForeground(&tip) == S_OK &&
+           tip == serviceId && SUCCEEDED(mgr->GetFocus(&doc)) && doc &&
+           SUCCEEDED(doc->GetTop(&ctx)) && ctx;
+  };
+  for (int i = 0; i < 200 && !ready(); ++i) pump();
+  auto press = [&](WPARAM key, bool expected) {
+    if (!ready()) return false;
+    LPARAM scan =
+        1 | (MapVirtualKeyW(static_cast<UINT>(key), MAPVK_VK_TO_VSC) << 16);
+    BOOL testDown = FALSE, eaten = FALSE;
+    if (FAILED(keys->TestKeyDown(key, scan, &testDown)) ||
+        (testDown && FAILED(keys->KeyDown(key, scan, &eaten))))
+      return false;
+    BOOL up = FALSE;
+    scan |= 0xc0000000;
+    if (SUCCEEDED(keys->TestKeyUp(key, scan, &up)) && up)
+      keys->KeyUp(key, scan, &up);
+    pump();
+    return !!eaten == expected;
+  };
+  // 连续提交两次，同时验证第一次提交后光标在新文本末尾。
+  for (auto key : std::wstring_view(L"NIHAO NIHAO "))
+    if (!press(key, true)) return false;
+  wchar_t value[16]{};
+  GetWindowTextW(field, value, 16);
+  if (std::wstring_view(value) != L"你好你好") return false;
+  SetWindowTextW(field, L"");
+  SendMessageW(field, EM_SETPASSWORDCHAR, L'*', 0);
+  if (!SendMessageW(field, EM_GETPASSWORDCHAR, 0, 0) || !press('N', false))
+    return false;
+  SendMessageW(field, EM_SETPASSWORDCHAR, 0, 0);
+  if (!SendMessageW(field, EM_SETREADONLY, TRUE, 0)) return false;
+  return press('N', false) && GetWindowTextLengthW(field) == 0;
+}
+
+bool run() {
+  ComPtr<ITfThreadMgr> mgr;
+  TfClientId id{};
+  if (FAILED(CoCreateInstance(CLSID_TF_ThreadMgr, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(&mgr))) ||
+      FAILED(mgr->Activate(&id)))
+    return false;
+  auto app = GetModuleHandleW(nullptr);
+  HWND host =
+      CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP, -16000,
+                      -16000, 480, 120, nullptr, nullptr, app, nullptr);
+  HWND field =
+      host ? CreateWindowExW(0, MSFTEDIT_CLASS, L"", WS_VISIBLE | WS_CHILD, 0,
+                             0, 420, 90, host, nullptr, app, nullptr)
+           : nullptr;
+  bool ok = field && test(mgr.Get(), field);
+  if (host) DestroyWindow(host);
+  mgr->Deactivate();
+  return ok;
+}
+}  // namespace
+
+int main() {
+  if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+  HMODULE rich =
+      LoadLibraryExW(L"msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  bool ok = rich && run();
+  CoUninitialize();
+  if (rich) FreeLibrary(rich);
+  if (!ok) std::fputs("Installed TSF RichEdit test failed.\n", stderr);
+  return ok ? 0 : 1;
+}
