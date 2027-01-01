@@ -31,6 +31,8 @@ try {
     $csc = Join-Path $env:windir 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
     & $csc /nologo /target:winexe /platform:x64 /codepage:65001 /r:System.Web.Extensions.dll "/out:$bin\Otoha-Settings.exe" "$PSScriptRoot\Settings.cs"
     if ($LASTEXITCODE) { throw '设置窗口编译失败。' }
+    $testSettings = Start-Process -FilePath "$bin\Otoha-Settings.exe" -ArgumentList '--check' -WindowStyle Hidden -Wait -PassThru
+    if ($testSettings.ExitCode) { throw '设置窗口自检失败。' }
     $engine = Join-Path $target 'release/examples/otoha-tsf-engine.exe'
     Copy-Item -LiteralPath $engine -Destination $bin -Force
     $dest = Join-Path $bin 'model.omp'
