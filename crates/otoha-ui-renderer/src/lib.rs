@@ -275,6 +275,24 @@ impl OtohaUiRenderer {
     pub fn new() -> Self {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
+        Self::from_database(db)
+    }
+
+    /// 优先读取宿主指定的字体，未找到简体中文字体时回退到系统查找。
+    pub fn with_font_files(files: impl IntoIterator<Item = std::path::PathBuf>) -> Self {
+        let mut db = fontdb::Database::new();
+        for path in files {
+            let _ = db.load_font_file(path);
+        }
+        let renderer = Self::from_database(db);
+        if renderer.resolved_fonts().cjk_sc.is_some() {
+            renderer
+        } else {
+            Self::new()
+        }
+    }
+
+    fn from_database(db: fontdb::Database) -> Self {
         let mut font_system = FontSystem::new_with_locale_and_db("zh-CN".to_string(), db);
         let fonts = ResolvedFonts::detect_and_lock(&mut font_system);
         Self {
