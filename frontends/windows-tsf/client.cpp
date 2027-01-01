@@ -98,7 +98,7 @@ struct Handle {
   }
 };
 }  // namespace
-bool Engine::start(HMODULE module, bool panel) {
+bool Engine::start(HMODULE module, bool panel, HWND wake) {
   if (process_ && WaitForSingleObject(process_, 0) == WAIT_OBJECT_0) close();
   if (process_) return true;
   panel_ = panel;
@@ -107,7 +107,7 @@ bool Engine::start(HMODULE module, bool panel) {
   auto dir = path.substr(0, path.find_last_of(L'\\'));
   auto exe = dir + L"\\otoha-tsf-engine.exe";
   SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-  Handle request, reply, sink;
+  Handle request, reply, sink, click;
   sink.value =
       CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                   &sa, OPEN_EXISTING, 0, nullptr);
@@ -118,8 +118,12 @@ bool Engine::start(HMODULE module, bool panel) {
       !SetHandleInformation(output_, HANDLE_FLAG_INHERIT, 0))
     return fail();
 
-  // 宿主可能同时持有其他可继承句柄，只允许传递这三个标准流。
-  HANDLE handles[] = {request.value, reply.value, sink.value};
+  // 除标准流外，仅交互浮窗继承点击管道的写端。
+  if (panel && wake &&
+      (!CreatePipe(&clicks_, &click.value, &sa, 4096) ||
+       !SetHandleInformation(clicks_, HANDLE_FLAG_INHERIT, 0)))
+    return fail();
+  HANDLE handles[] = {request.value, reply.value, sink.value, click.value};
   SIZE_T size = 0;
   InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
   if (!size) return fail();
@@ -136,9 +140,12 @@ bool Engine::start(HMODULE module, bool panel) {
     return fail();
   PROCESS_INFORMATION pi{};
   auto command = L"\"" + exe + (panel ? L"\" --panel" : L"\" --context");
+  if (click.value)
+    command += L" " + std::to_wstring(reinterpret_cast<UINT_PTR>(wake)) +
+               L" " + std::to_wstring(reinterpret_cast<UINT_PTR>(click.value));
   bool ok = UpdateProcThreadAttribute(
                 si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                handles, sizeof(handles), nullptr, nullptr) &&
+                handles, sizeof(HANDLE) * (click.value ? 4 : 3), nullptr, nullptr) &&
             CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE,
                            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
                            nullptr, dir.c_str(), &si.StartupInfo, &pi);
@@ -154,7 +161,9 @@ void Engine::close() {
   if (input_) CloseHandle(input_);
   if (output_) CloseHandle(output_);
   if (process_) CloseHandle(process_);
-  process_ = input_ = output_ = nullptr;
+  if (clicks_) CloseHandle(clicks_);
+  process_ = input_ = output_ = clicks_ = nullptr;
+  frame_ = 0;
   initialized_ = composing_ = false;
 }
 bool Engine::fail() {
@@ -247,7 +256,24 @@ bool Engine::send(BYTE code, Result& reply, const BeforeCursor* context,
   if (pos != n) return fail();
   reply.consumed = (data.bytes[0] & 1) != 0;
   composing_ = panel_ ? (data.bytes[0] & 2) != 0 : !reply.preedit.empty();
+  ++frame_;
   return true;
+}
+BYTE Engine::takeClick() {
+  // 窗口消息只负责唤醒。只接受本实例管道中与当前候选帧一致的操作。
+  BYTE event[5]{};
+  DWORD avail = 0, readBytes = 0, frame = 0;
+  if (!clicks_ || !PeekNamedPipe(clicks_, nullptr, 0, nullptr, &avail, nullptr) ||
+      avail < sizeof(event) ||
+      !ReadFile(clicks_, event, sizeof(event), &readBytes, nullptr) ||
+      readBytes != sizeof(event))
+    return 0;
+  memcpy(&frame, event, sizeof(frame));
+  BYTE code = event[4];
+  if (!composing_ || frame != frame_ ||
+      !(code == 5 || code == 6 || (code >= '1' && code <= '9')))
+    return 0;
+  return code;
 }
 void Engine::reset() noexcept {
   if (!initialized_) return;

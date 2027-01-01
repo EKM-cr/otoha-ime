@@ -16,8 +16,11 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::Threading::GetCurrentThreadId,
-        UI::{HiDpi::*, WindowsAndMessaging::*},
+        Storage::FileSystem::WriteFile,
+        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+        UI::{
+            Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*,
+        },
     },
     core::w,
 };
@@ -42,7 +45,70 @@ fn renderer() -> OtohaUiRenderer {
         .map(|file| fonts.join(file)),
     )
 }
-type Pending = Arc<Mutex<Option<(PanelSnapshot, [i32; 4])>>>;
+type Pending = Arc<Mutex<Option<(PanelSnapshot, [i32; 4], u32)>>>;
+const WAKE: u32 = WM_APP + 0x341;
+
+unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_CLOSE => 0,
+        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+    }
+}
+
+#[derive(Default)]
+struct Pointer {
+    frame: u32,
+    scale: f32,
+    prev: bool,
+    next: bool,
+    pressed: Option<u8>,
+}
+impl Pointer {
+    fn action(&self, hit: i32) -> Option<u8> {
+        match hit {
+            -2 if self.prev => Some(5),
+            -3 if self.next => Some(6),
+            0..=8 => Some(b'1' + hit as u8),
+            _ => None,
+        }
+    }
+    fn button(&mut self, down: bool, hit: i32) -> Option<u8> {
+        let action = self.action(hit);
+        if down {
+            self.pressed = action;
+            return None;
+        }
+        self.pressed.take().filter(|a| Some(*a) == action)
+    }
+}
+
+// 点击只回传显示帧号和页内操作。旧宿主没有传入通知窗口时仍保持穿透。
+struct Listener {
+    hwnd: usize,
+    pipe: usize,
+}
+impl Listener {
+    fn from_args() -> Option<Self> {
+        let mut args = std::env::args().skip(2);
+        Some(Self {
+            hwnd: args.next()?.parse().ok()?,
+            pipe: args.next()?.parse().ok()?,
+        })
+    }
+    fn send(&self, frame: u32, code: u8) {
+        let mut event = [0; 5];
+        event[..4].copy_from_slice(&frame.to_le_bytes());
+        event[4] = code;
+        let mut n = 0;
+        unsafe {
+            if WriteFile(self.pipe as HANDLE, event.as_ptr(), 5, &mut n, null_mut()) != 0 && n == 5
+            {
+                PostMessageW(self.hwnd as HWND, WAKE, 0, 0);
+            }
+        }
+    }
+}
 
 fn snapshot(s: &SessionFsm) -> PanelSnapshot {
     if !s.is_composing() {
@@ -81,6 +147,7 @@ fn snapshot(s: &SessionFsm) -> PanelSnapshot {
 
 // 只有一个待绘制快照。消息不带文本和指针，慢帧不会让推理线程等待。
 pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4])> {
+    let listener = Listener::from_args();
     let pending: Pending = Arc::default();
     let next = pending.clone();
     let (tx, rx) = mpsc::sync_channel(1);
@@ -90,22 +157,35 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4])> {
             // 窗口和 GDI 对象仅在本线程使用，主线程关闭管道时整个引擎退出。
             unsafe {
                 SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                let class = WNDCLASSW {
+                    hInstance: GetModuleHandleW(null()),
+                    lpfnWndProc: Some(panel_proc),
+                    lpszClassName: w!("Otoha.TSF.Candidates"),
+                    ..zeroed()
+                };
+                if RegisterClassW(&class) == 0 {
+                    return;
+                }
                 let hwnd = CreateWindowExW(
                     WS_EX_LAYERED
                         | WS_EX_TOOLWINDOW
                         | WS_EX_NOACTIVATE
                         | WS_EX_TOPMOST
-                        | WS_EX_TRANSPARENT,
-                    w!("STATIC"),
+                        | if listener.is_none() {
+                            WS_EX_TRANSPARENT
+                        } else {
+                            0
+                        },
+                    class.lpszClassName,
                     null(),
-                    WS_POPUP | WS_DISABLED,
+                    WS_POPUP,
                     0,
                     0,
                     0,
                     0,
                     null_mut(),
                     null_mut(),
-                    null_mut(),
+                    class.hInstance,
                     null(),
                 );
                 if hwnd.is_null() {
@@ -117,17 +197,72 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4])> {
                 }
                 let mut ui = renderer();
                 let mut surface = Surface::default();
+                let mut pointer = Pointer::default();
+                let mut position = POINT { x: 0, y: 0 };
                 let since = Instant::now();
                 let mut msg: MSG = zeroed();
                 while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    if msg.hwnd == hwnd
+                        && matches!(
+                            msg.message,
+                            WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP
+                        )
+                    {
+                        let Some(host) = &listener else { continue };
+                        if pointer.scale == 0. || next.lock().unwrap().is_some() {
+                            continue;
+                        }
+                        let hit = if msg.message == WM_MOUSELEAVE {
+                            pointer.pressed = None;
+                            -1
+                        } else {
+                            let x = msg.lParam as i16 as f32 / pointer.scale;
+                            let y = (msg.lParam >> 16) as i16 as f32 / pointer.scale;
+                            ui.hit_test(x, y)
+                        };
+                        if matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONUP) {
+                            if let Some(code) = pointer.button(msg.message == WM_LBUTTONDOWN, hit) {
+                                host.send(pointer.frame, code);
+                            }
+                            continue;
+                        }
+                        if msg.message == WM_MOUSEMOVE {
+                            TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            });
+                            SetCursor(LoadCursorW(
+                                null_mut(),
+                                if pointer.action(hit).is_some() {
+                                    IDC_HAND
+                                } else {
+                                    IDC_ARROW
+                                },
+                            ));
+                        }
+                        let time = since.elapsed().as_millis() as u64;
+                        if ui.set_hover_at(hit, time) {
+                            let m = ui.measure(time);
+                            if surface.draw(&mut ui, m.buffer_w, m.buffer_h, time)
+                                && next.lock().unwrap().is_none()
+                            {
+                                surface.show(hwnd, &position, m.buffer_w, m.buffer_h);
+                            }
+                        }
+                        continue;
+                    }
                     if msg.message != REFRESH || !msg.hwnd.is_null() {
                         DispatchMessageW(&msg);
                         continue;
                     }
-                    let Some((snap, [left, top, right, bottom])) = next.lock().unwrap().take()
+                    let Some((snap, [left, top, right, bottom], frame)) =
+                        next.lock().unwrap().take()
                     else {
                         continue;
                     };
+                    pointer = Pointer::default();
                     if !snap.visible {
                         ShowWindow(hwnd, SW_HIDE);
                         ui.reset_immediate();
@@ -159,6 +294,8 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4])> {
                         ..Default::default()
                     });
                     let time = since.elapsed().as_millis() as u64;
+                    let (prev, more) = (snap.has_prev_page, snap.has_next_page);
+                    ui.set_hover_at(-1, time);
                     ui.update_snapshot(snap, time);
                     let m = ui.measure(time);
                     let (width, height) = (m.buffer_w, m.buffer_h);
@@ -183,39 +320,33 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4])> {
                     } else {
                         (top - height as i32 - gap + ay).max(wa.top - ay)
                     };
-                    let size = SIZE {
-                        cx: width as i32,
-                        cy: height as i32,
-                    };
-                    let blend = BLENDFUNCTION {
-                        BlendOp: AC_SRC_OVER as u8,
-                        BlendFlags: 0,
-                        SourceConstantAlpha: 255,
-                        AlphaFormat: AC_SRC_ALPHA as u8,
-                    };
-                    if UpdateLayeredWindow(
-                        hwnd,
-                        null_mut(),
-                        &POINT { x, y },
-                        &size,
-                        surface.dc,
-                        &POINT { x: 0, y: 0 },
-                        0,
-                        &blend,
-                        ULW_ALPHA,
-                    ) != 0
-                        && IsWindowVisible(hwnd) == 0
-                    {
-                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    position = POINT { x, y };
+                    if surface.show(hwnd, &position, width, height) {
+                        pointer = Pointer {
+                            frame,
+                            scale,
+                            prev,
+                            next: more,
+                            pressed: None,
+                        };
+                        if IsWindowVisible(hwnd) == 0 {
+                            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        }
                     }
                 }
                 DestroyWindow(hwnd);
             }
         })?;
     let tid = rx.recv()?;
+    let mut frame = 0u32;
     Ok(move |session: &SessionFsm, caret| {
+        frame = frame.wrapping_add(1);
         let snap = snapshot(session);
-        let wake = pending.lock().unwrap().replace((snap, caret)).is_none();
+        let wake = pending
+            .lock()
+            .unwrap()
+            .replace((snap, caret, frame))
+            .is_none();
         if wake {
             // 线程消息只唤醒本进程的绘制线程。
             unsafe {
@@ -223,6 +354,34 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4])> {
             }
         }
     })
+}
+
+impl Surface {
+    unsafe fn show(&self, hwnd: HWND, position: &POINT, width: u32, height: u32) -> bool {
+        let size = SIZE {
+            cx: width as i32,
+            cy: height as i32,
+        };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            UpdateLayeredWindow(
+                hwnd,
+                null_mut(),
+                position,
+                &size,
+                self.dc,
+                &POINT { x: 0, y: 0 },
+                0,
+                &blend,
+                ULW_ALPHA,
+            ) != 0
+        }
+    }
 }
 
 #[derive(Default)]
@@ -296,6 +455,31 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clicks_require_same_enabled_target() {
+        let mut p = Pointer {
+            next: true,
+            ..Default::default()
+        };
+        assert_eq!(p.action(-2), None);
+        assert_eq!(p.action(-1), None);
+        assert_eq!(p.button(true, -3), None);
+        assert_eq!(p.button(false, -3), Some(6));
+        assert_eq!(p.button(false, -3), None);
+        p = Pointer {
+            prev: true,
+            ..Default::default()
+        };
+        assert_eq!(p.action(-3), None);
+        assert_eq!(p.action(-2), Some(5));
+        p.button(true, 1);
+        assert_eq!(p.button(false, 2), None);
+        p.button(true, 4);
+        assert_eq!(p.button(false, 4), Some(b'5'));
+        p.button(true, 0);
+        p = Pointer::default();
+        assert_eq!(p.button(false, 0), None);
+    }
     #[test]
     fn draw_panel_when_text_changes() {
         let started = Instant::now();

@@ -22,7 +22,7 @@ if(BUILD_TESTING)
 endif()
 
 add_library(otoha-tsf SHARED service.cpp registration.cpp otoha.def)
-target_link_libraries(otoha-tsf PRIVATE otoha-client ole32 oleaut32 uuid advapi32)
+target_link_libraries(otoha-tsf PRIVATE otoha-client ole32 oleaut32 uuid advapi32 comctl32)
 if(BUILD_TESTING)
   add_executable(otoha-tsf-test tsf_smoke.cpp)
   target_link_libraries(otoha-tsf-test PRIVATE otoha-client ole32 uuid)

@@ -6,6 +6,7 @@
 #include <string>
 
 namespace otoha {
+constexpr UINT panelWake = WM_APP + 0x341;
 struct Result {
   bool consumed = false;
   std::wstring commit, preedit, candidates;
@@ -62,7 +63,8 @@ class Engine {
   Engine(const Engine&) = delete;
   Engine& operator=(const Engine&) = delete;
   ~Engine() { close(); }
-  bool start(HMODULE module, bool panel = false);
+  bool start(HMODULE module, bool panel = false, HWND wake = nullptr);
+  BYTE takeClick();
   bool ready(DWORD timeout);
   bool send(BYTE code, Result& reply, const BeforeCursor* context = nullptr,
             const RECT* caret = nullptr);
@@ -74,6 +76,8 @@ class Engine {
   bool read(void* dst, DWORD length, DWORD timeout);
   bool fail();
   HANDLE process_ = nullptr, input_ = nullptr, output_ = nullptr;
+  HANDLE clicks_ = nullptr;
+  DWORD frame_ = 0;
   bool initialized_ = false, composing_ = false, panel_ = false;
 };
 }  // namespace otoha

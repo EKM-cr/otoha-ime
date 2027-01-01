@@ -1,6 +1,7 @@
 // Windows 桌面文字服务。预编辑只在候选窗显示，上屏才写入宿主选区。
 // 许可证：GPL-3.0-or-later
 #include "client.h"
+#include <commctrl.h>
 #include <msctf.h>
 #include <initguid.h>
 #include <inputscope.h>
@@ -210,21 +211,60 @@ class Service final : public ITfTextInputProcessorEx,
   DWORD focusCookie_ = TF_INVALID_COOKIE;
   Engine engine_;
   InputMode mode_;
+  ComPtr<ITfThreadMgr> manager_;
+  ComPtr<ITfContext> composingContext_;
+  HWND wake_ = nullptr, field_ = nullptr;
+  RECT anchor_{};
+  bool dispatching_ = false;
+
+  static LRESULT CALLBACK listener(HWND hwnd, UINT msg, WPARAM w, LPARAM l,
+                                   UINT_PTR id, DWORD_PTR data) {
+    auto* self = reinterpret_cast<Service*>(data);
+    if (msg == panelWake) {
+      self->AddRef();
+      self->click();
+      self->Release();
+      return 0;
+    }
+    if (msg == WM_NCDESTROY) {
+      RemoveWindowSubclass(hwnd, listener, id);
+      self->wake_ = nullptr;
+    }
+    return DefSubclassProc(hwnd, msg, w, l);
+  }
+  void click() {
+    BYTE code = engine_.takeClick();
+    if (!code || dispatching_ || mode_.english() || !manager_ || !field_ ||
+        GetFocus() != field_ ||
+        GetWindowThreadProcessId(GetForegroundWindow(), nullptr) !=
+            GetCurrentThreadId())
+      return;
+    ComPtr<ITfDocumentMgr> doc;
+    ComPtr<ITfContext> ctx;
+    if (FAILED(manager_->GetFocus(&doc)) || !doc || FAILED(doc->GetTop(&ctx)) ||
+        !ctx || ctx.Get() != composingContext_.Get())
+      return;
+    mode_.cancel();
+    dispatch(ctx.Get(), code, true);
+  }
   // 只在当前前台线程准备引擎。预热时不访问文本或发送按键。
   void warmup() noexcept {
     HWND focus = GetFocus();
-    if (!focus || mode_.english() ||
+    // 注册按键接收器期间也可能同步回调焦点事件，须等通知窗口准备好。
+    if (!manager_ || !focus || mode_.english() ||
         GetWindowThreadProcessId(GetForegroundWindow(), nullptr) !=
             GetCurrentThreadId())
       return;
     try {
-      engine_.start(module, true);
+      engine_.start(module, true, wake_);
     } catch (...) {
       engine_.close();
     }
   }
   void reset() {
     mode_.cancel();
+    composingContext_.Reset();
+    field_ = nullptr;
     engine_.reset();
   }
 
@@ -282,10 +322,24 @@ class Service final : public ITfTextInputProcessorEx,
     id_ = id;
     keys_ = keys;
     events_ = events;
+    manager_ = mgr;
+    // 仅接收唤醒消息，不显示窗口、不接管焦点。创建失败时仍可用键盘。
+    wake_ = CreateWindowExW(0, L"STATIC", nullptr, 0, 0, 0, 0, 0,
+                            HWND_MESSAGE, nullptr, module, nullptr);
+    if (wake_ && !SetWindowSubclass(wake_, listener, 1,
+                                     reinterpret_cast<DWORD_PTR>(this))) {
+      DestroyWindow(wake_);
+      wake_ = nullptr;
+    }
+    warmup();
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE Deactivate() override {
     mode_ = {};
+    if (wake_) DestroyWindow(wake_);
+    composingContext_.Reset();
+    field_ = nullptr;
+    manager_.Reset();
     if (keys_) keys_->UnadviseKeyEventSink(id_);
     if (events_) {
       events_->UnadviseSink(focusCookie_);
@@ -329,6 +383,8 @@ class Service final : public ITfTextInputProcessorEx,
   }
   HRESULT STDMETHODCALLTYPE OnKillThreadFocus() override {
     mode_.cancel();
+    composingContext_.Reset();
+    field_ = nullptr;
     engine_.close();
     return S_OK;
   }
@@ -359,11 +415,17 @@ class Service final : public ITfTextInputProcessorEx,
     if (code) *eat = dispatch(ctx, code);
     return S_OK;
   }
-  bool dispatch(ITfContext* ctx, BYTE code) {
+  bool dispatch(ITfContext* ctx, BYTE code, bool mouse = false) {
+    if (dispatching_) return false;
+    dispatching_ = true;
+    struct Guard {
+      bool& busy;
+      ~Guard() { busy = false; }
+    } guard{dispatching_};
     try {
       POINT pt{};
       GetCursorPos(&pt);
-      RECT rect{pt.x, pt.y, pt.x, pt.y};
+      RECT rect = mouse ? anchor_ : RECT{pt.x, pt.y, pt.x, pt.y};
       BeforeCursor before;
       if (disabled(ctx) ||
           !edit(ctx, id_, {}, rect, needsContext(code) ? &before : nullptr)) {
@@ -371,7 +433,7 @@ class Service final : public ITfTextInputProcessorEx,
         return false;
       }
       Result out;
-      if (!engine_.start(module, true) ||
+      if (!engine_.start(module, true, wake_) ||
           !engine_.send(code, out, &before, &rect)) {
         reset();
         return false;
@@ -380,6 +442,9 @@ class Service final : public ITfTextInputProcessorEx,
         reset();
         return false;
       }
+      composingContext_ = engine_.composing() ? ctx : nullptr;
+      field_ = engine_.composing() ? GetFocus() : nullptr;
+      anchor_ = rect;
       return out.consumed;
     } catch (...) {
       engine_.close();
