@@ -118,7 +118,7 @@ sealed class Settings : Form
         catch (Exception)
         {
             if (!IsDisposed) view.CoreWebView2.PostWebMessageAsJson(
-                "{\"error\":\"操作失败，请检查本机配置、短语格式与文件权限。\"}");
+                "{\"error\":\"操作失败，请检查本机配置、文件权限、模型兼容性或重复的模型 ID。\"}");
         }
         finally { busy = false; }
     }
@@ -129,8 +129,9 @@ sealed class Settings : Form
             "document.querySelectorAll('main [role=switch]').length === 9 && click('[aria-label=科学计算与进制]')",
             "off('科学计算与进制') && tab('输入方案')",
             "document.querySelector('main').innerText.includes('小鹤') && tab('手感与隐私')",
-            "click('[aria-label=减弱候选框动态效果]')",
-            "document.querySelector('[aria-label=减弱候选框动态效果]').getAttribute('aria-checked') === 'true'"
+            "document.querySelector('main').innerText.includes('修订矩阵') && click('[aria-label=减弱候选框动态效果]')",
+            "document.querySelector('[aria-label=减弱候选框动态效果]').getAttribute('aria-checked') === 'true' && tab('推理引擎')",
+            "document.querySelector('main').innerText.includes('导入 .omp') && !document.querySelector('main').innerText.includes('在线模型')"
         };
         for (int step = 0; step < tests.Length; ++step)
         {

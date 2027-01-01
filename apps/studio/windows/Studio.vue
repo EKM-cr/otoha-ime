@@ -12,18 +12,25 @@ import SettingsCard from "../src/components/ui/SettingsCard.vue";
 import SettingsGroup from "../src/components/ui/SettingsGroup.vue";
 import ToggleSwitch from "../src/components/ui/ToggleSwitch.vue";
 import InputSchemesView from "../src/views/InputSchemesView.vue";
+import ModelsView from "../src/views/ModelsView.vue";
+import ChunkMatrixSection from "../src/components/preferences/ChunkMatrixSection.vue";
 import LexiconView from "../src/views/LexiconView.vue";
 import { NAV_GROUPS, type NavTab } from "../src/composables/navigation";
 import { useTheme } from "../src/composables/useTheme";
-import type { DoublePinyinDef, LearnedEntry, RuntimeConfig, RuntimeConfigPatch, SchemeMeta, UserPhrase } from "../src/types/runtime";
+import type { DoublePinyinDef, LearnedEntry, ModelInfo, RuntimeConfig, RuntimeConfigPatch, SchemeMeta, UserPhrase } from "../src/types/runtime";
 
 interface Preferences {
+  advanced: Partial<RuntimeConfig>;
+  typo: boolean; fuzzy: number;
   scheme: string; theme: string; auto_theme: boolean; font_size: number; reduced_motion: boolean;
   scale: number; width: number; brace: number; learn_words: boolean; remember_apps: boolean;
   no_windows: boolean; ascii_punct: boolean; phrases: UserPhrase[];
   tools_enabled: RuntimeConfig["tools_enabled"];
 }
 interface State {
+  models: ModelInfo[];
+  active_model_id: string;
+  supports_dag: boolean;
   prefs: Preferences;
   config: RuntimeConfig;
   keymap: DoublePinyinDef;
@@ -40,7 +47,7 @@ const sizes = [
   { key: "width", title: "最大宽度（逻辑像素）", initial: 800, min: 360, max: 1280, step: 40 },
 ] as const;
 const groups = NAV_GROUPS.map(g => ({ ...g, items: g.items.filter(i =>
-  ["schemes", "lexicon", "preferences"].includes(i.id)) })).filter(g => g.items.length);
+  ["models", "schemes", "lexicon", "preferences"].includes(i.id)) })).filter(g => g.items.length);
 const tab = ref<NavTab>("lexicon");
 const collapsed = ref(false);
 const state = ref<State>();
@@ -77,11 +84,15 @@ send("read");
 function save(patch: Partial<Preferences>) {
   send("save", { prefs: { ...prefs.value, ...patch } });
 }
-function patchConfig(patch: RuntimeConfigPatch) {
+function patchConfig(patch: RuntimeConfigPatch | Partial<RuntimeConfig>) {
+  const advanced = { ...prefs.value!.advanced, ...patch };
+  if (patch.beam_prune_gap != null && patch.beam_prune_gap_auto == null) advanced.beam_prune_gap_auto = false;
+  if (patch.second_sentence_margin != null && patch.second_sentence_margin_auto == null) advanced.second_sentence_margin_auto = false;
   const c = { ...state.value!.config, ...patch };
   send("save", { prefs: { ...prefs.value,
-    scheme: c.input_scheme, no_abbr: !c.abbr_pinyin_enabled, fuzzy: c.fuzzy_pinyin_mask,
-    typo: c.typo_1edit_enabled, traditional: c.traditional_chinese,
+    scheme: c.input_scheme, no_abbr: !c.abbr_pinyin_enabled, advanced,
+    fuzzy: state.value!.supports_dag ? c.fuzzy_pinyin_mask : prefs.value!.fuzzy,
+    typo: state.value!.supports_dag ? c.typo_1edit_enabled : prefs.value!.typo, traditional: c.traditional_chinese,
     compact: c.double_pinyin_preedit_mode === "compact", page_size: c.candidate_page_size,
     comma_paging: c.comma_period_paging, no_brackets: !c.select_char_brackets,
     no_smart_number: !c.smart_number_punct, no_underline: !c.candidate_underline,
@@ -134,7 +145,7 @@ function importPhrases(text: string, merge: boolean) {
           <PanelLeftOpen v-if="collapsed" class="h-4 w-4" /><PanelLeftClose v-else class="h-4 w-4" />
         </button>
         <span role="status" class="text-xs" :class="message ? 'text-primary' : 'text-text-muted'">
-          {{ message || (saving ? "正在读取或保存…" : "修改自动保存，重新启动输入引擎后生效") }}
+          {{ message || (saving ? "正在读取或保存…" : "修改自动保存，下一次组句生效") }}
         </span>
         <button type="button" :disabled="saving" class="otoha-btn-ghost h-8 w-8 p-0" title="切换主题" @click="switchTheme">
           <Sun v-if="theme === 'dark'" class="h-4 w-4" /><Moon v-else class="h-4 w-4" />
@@ -148,8 +159,15 @@ function importPhrases(text: string, merge: boolean) {
             @update-tools="v => save({ tools_enabled: v })" @save-phrases="v => save({ phrases: v })"
             @import-phrases="importPhrases" @notify="v => message = v" @refresh-learned="refreshWords"
             @forget-learned="(key, word) => send('forget', { key, word })" @clear-learning="send('clear')" />
+          <ModelsView v-else-if="tab === 'models'" standalone online :config="state.config"
+            :runtime-version="version" :models="state.models" :active-model-id="state.active_model_id"
+            :model-ready="!!state.active_model_id" :sae-patches="[]" :loading-sae-patches="false"
+            :lexicon-packs="[]" :rule-packs="[]" :loading-packs="false"
+            :updater-state="null" :update-progress="null" :saving="saving" :loading="saving"
+            @refresh="send('read')" @switch-model="id => send('switch', { id })"
+            @import-model="source => send('import', { source })" @patch-config="patchConfig" />
           <InputSchemesView v-else-if="tab === 'schemes'" online :saving="saving" :config="state.config"
-            :schemes="state.schemes" :custom-keymap="state.keymap" supports-dag
+            :schemes="state.schemes" :custom-keymap="state.keymap" :supports-dag="state.supports_dag"
             @select-scheme="scheme => save({ scheme })" @patch-config="patchConfig"
             @toggle-abbr-pinyin="v => patchConfig({ abbr_pinyin_enabled: v })"
             @save-custom-keymap="keymap => send('keymap', { keymap })" />
@@ -188,6 +206,7 @@ function importPhrases(text: string, merge: boolean) {
               </SettingsCard>
               <ClearLearningModal standalone online :open="showClear" :saving="saving" @close="showClear = false" @confirm="send('clear')" />
             </SettingsGroup>
+            <ChunkMatrixSection online :saving="saving" :config="state.config" @patch-config="patchConfig" />
             <DecodingContextSection standalone online :saving="saving" :config="state.config" @patch-config="patchConfig" />
           </template>
         </div>

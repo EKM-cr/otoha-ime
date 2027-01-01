@@ -48,6 +48,7 @@ fn renderer() -> OtohaUiRenderer {
     )
 }
 struct Update {
+    style: Style,
     snap: PanelSnapshot,
     grid: Option<MatrixSnapshot>,
     caret: [i32; 4],
@@ -285,31 +286,50 @@ fn fit(snap: &mut PanelSnapshot, width: f32, font: f32) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Style {
+    zoom: f32,
+    font: f32,
+    max_width: f32,
+    theme: ThemeMode,
+    reduced_motion: bool,
+}
+impl From<&super::Preferences> for Style {
+    fn from(prefs: &super::Preferences) -> Self {
+        let zoom = if prefs.scale == 0 {
+            1.
+        } else {
+            prefs.scale.clamp(75, 150) as f32 / 100.
+        };
+        let font = if prefs.font_size == 0. {
+            17.5
+        } else {
+            prefs.font_size.clamp(11., 28.)
+        };
+        let max_width = if prefs.width == 0 {
+            800.
+        } else {
+            prefs.width.clamp(360, 1280) as f32
+        };
+        let theme = match prefs.theme.as_str() {
+            "dark" => ThemeMode::Dark,
+            "sakura_dark" => ThemeMode::SakuraDark,
+            "sakura_light" => ThemeMode::SakuraLight,
+            _ => ThemeMode::Light,
+        };
+        Self {
+            zoom,
+            font,
+            max_width,
+            theme,
+            reduced_motion: prefs.reduced_motion,
+        }
+    }
+}
+
 // 只有一个待绘制快照。消息不带文本和指针，慢帧不会让推理线程等待。
-pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4], bool)> {
+pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4], bool, &super::Preferences)> {
     let listener = Listener::from_args();
-    let prefs = super::Preferences::read();
-    let zoom = if prefs.scale == 0 {
-        1.
-    } else {
-        prefs.scale.clamp(75, 150) as f32 / 100.
-    };
-    let font = if prefs.font_size == 0. {
-        17.5
-    } else {
-        prefs.font_size.clamp(11., 28.)
-    };
-    let max_width = if prefs.width == 0 {
-        800.
-    } else {
-        prefs.width.clamp(360, 1280) as f32
-    };
-    let theme = match prefs.theme.as_str() {
-        "dark" => ThemeMode::Dark,
-        "sakura_dark" => ThemeMode::SakuraDark,
-        "sakura_light" => ThemeMode::SakuraLight,
-        _ => ThemeMode::Light,
-    };
     let pending: Pending = Arc::default();
     let next = pending.clone();
     let (tx, rx) = mpsc::sync_channel(1);
@@ -431,6 +451,14 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4], bool)> {
                         }
                     } else if msg.message == REFRESH && msg.hwnd.is_null() {
                         let Some(Update {
+                            style:
+                                Style {
+                                    zoom,
+                                    font,
+                                    max_width,
+                                    theme,
+                                    reduced_motion,
+                                },
                             mut snap,
                             grid,
                             caret: [left, top, right, bottom],
@@ -482,7 +510,7 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4], bool)> {
                             fit(&mut snap, width_cap, font);
                             ui.set_config(RenderConfig {
                                 theme,
-                                reduced_motion: prefs.reduced_motion,
+                                reduced_motion,
                                 font_size_px: font,
                                 scale_factor: scale,
                                 max_logical_w: width_cap,
@@ -579,35 +607,45 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4], bool)> {
         })?;
     let tid = rx.recv()?;
     let mut frame = 0u32;
-    Ok(move |session: &SessionFsm, caret, reset: bool| {
-        frame = frame.wrapping_add(1);
-        let snap = snapshot(session);
-        let grid = matrix_snapshot(session, &snap);
-        let exit = if session.last_commit().commit_text.is_empty() {
-            ExitReason::Cancel
-        } else {
-            ExitReason::Commit
-        };
-        let wake = {
-            let mut slot = pending.lock().unwrap();
-            let reset = reset || slot.as_ref().is_some_and(|old| old.reset);
-            slot.replace(Update {
-                snap,
-                grid,
-                caret,
-                frame,
-                exit,
-                reset,
-            })
-            .is_none()
-        };
-        if wake {
-            // 线程消息只唤醒本进程的绘制线程。
-            unsafe {
-                PostThreadMessageW(tid, REFRESH, 0, 0);
+    Ok(
+        move |session: &SessionFsm, caret, reset: bool, prefs: &super::Preferences| {
+            frame = frame.wrapping_add(1);
+            let snap = snapshot(session);
+            let mut grid = matrix_snapshot(session, &snap);
+            if let Some(g) = &mut grid {
+                g.low_margin_threshold = prefs
+                    .advanced
+                    .chunk_low_margin_threshold
+                    .unwrap_or(0.35)
+                    .clamp(0., 5.);
             }
-        }
-    })
+            let exit = if session.last_commit().commit_text.is_empty() {
+                ExitReason::Cancel
+            } else {
+                ExitReason::Commit
+            };
+            let wake = {
+                let mut slot = pending.lock().unwrap();
+                let reset = reset || slot.as_ref().is_some_and(|old| old.reset);
+                slot.replace(Update {
+                    style: Style::from(prefs),
+                    snap,
+                    grid,
+                    caret,
+                    frame,
+                    exit,
+                    reset,
+                })
+                .is_none()
+            };
+            if wake {
+                // 线程消息只唤醒本进程的绘制线程。
+                unsafe {
+                    PostThreadMessageW(tid, REFRESH, 0, 0);
+                }
+            }
+        },
+    )
 }
 
 impl Surface {

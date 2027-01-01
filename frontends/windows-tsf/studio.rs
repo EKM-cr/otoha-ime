@@ -1,4 +1,4 @@
-//! Studio 本地适配。只接受固定操作，不接收路径，也不加载模型。
+//! Studio 本地适配。只接受固定操作，本地模型路径只用于导入。
 //! 许可证：GPL-3.0-or-later
 use super::{Preferences, memory, preferences};
 use anyhow::{Context, Result, ensure};
@@ -16,6 +16,8 @@ use std::{
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Read,
+    Import { source: String },
+    Switch { id: String },
     Save { prefs: Box<Preferences> },
     Keymap { keymap: Box<DoublePinyinDef> },
     Words,
@@ -27,6 +29,14 @@ fn handle(dir: &Path, req: Request) -> Result<Value> {
     let settings = dir.join("settings.json");
     let custom = dir.join("custom_double_pinyin.json");
     let mut prefs = match req {
+        Request::Import { source } => {
+            super::models::import(dir, Path::new(source.trim()))?;
+            return handle(dir, Request::Read);
+        }
+        Request::Switch { id } => {
+            super::models::switch(dir, &id)?;
+            return handle(dir, Request::Read);
+        }
         Request::Words => return Ok(json!(memory::studio_words(dir, None)?)),
         Request::Forget { key, word } => {
             return Ok(json!(memory::studio_words(dir, Some((&key, &word)))?));
@@ -74,7 +84,8 @@ fn handle(dir: &Path, req: Request) -> Result<Value> {
     };
     prefs.tools_enabled = prefs.tools();
     prefs.no_tools = false;
-    let config = prefs.runtime();
+    let mut config = prefs.runtime();
+    let (models, active_model_id, supports_dag) = super::models::catalog(dir, &mut config)?;
     for (i, p) in prefs.phrases.iter_mut().enumerate() {
         if p.id.is_empty() {
             p.id = format!("legacy-{i}");
@@ -82,7 +93,7 @@ fn handle(dir: &Path, req: Request) -> Result<Value> {
     }
     let keymap = load_custom_double_pinyin(&custom);
     Ok(
-        json!({"prefs":prefs,"config":config,"keymap":keymap,"schemes":list_builtin_scheme_metas(&keymap)}),
+        json!({"models":models,"active_model_id":active_model_id,"supports_dag":supports_dag,"prefs":prefs,"config":config,"keymap":keymap,"schemes":list_builtin_scheme_metas(&keymap)}),
     )
 }
 pub fn serve() -> Result<()> {
@@ -98,6 +109,17 @@ pub fn serve() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn matrix_and_decoding_preferences_survive_round_trip() {
+        let p: Preferences = serde_json::from_str(r#"{"advanced":{"chunk_grid_trigger_key":"shift_tab","chunk_repredict_mode":"lock_left_auto","chunk_low_margin_threshold":2.5,"beam_width":7,"stats_enabled":true,"context_disambiguation_enabled":true}}"#).unwrap();
+        let p: Preferences = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        let cfg = p.runtime();
+        assert_eq!(cfg.chunk_grid_trigger_key, "shift_tab");
+        assert_eq!(cfg.chunk_low_margin_threshold, 2.5);
+        assert_eq!(cfg.beam_width, 7);
+        assert!(!cfg.stats_enabled && !cfg.context_disambiguation_enabled);
+        assert!(!super::super::matrix::config(&cfg, false).chunk_grid_enabled);
+    }
     #[test]
     fn switches_match_runtime_and_migrate_old_settings() {
         let legacy: Preferences = serde_json::from_str(r#"{"no_tools":true}"#).unwrap();

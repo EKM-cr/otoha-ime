@@ -1,11 +1,11 @@
 //! 只读用户主动保存的前端选项，不把运行时状态或打字历史写回配置。
 use otoha_rt::{
     composer::UserPhraseLookup,
-    config::{RuntimeConfig, ToolsConfig, UserPhrase},
+    config::{ConfigPatch, RuntimeConfig, ToolsConfig, UserPhrase},
 };
 use std::{io::Read, path::PathBuf};
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub scheme: String,
@@ -36,6 +36,24 @@ pub struct Preferences {
     pub no_underline: bool,
     pub brace: u8,
     pub phrases: Vec<UserPhrase>,
+    pub advanced: Advanced,
+}
+
+// 只接收 Studio 已接通的运行时选项，不能借配置补丁开启前文或统计。
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Advanced {
+    pub chunk_grid_enabled: Option<bool>,
+    pub chunk_grid_trigger_key: Option<String>,
+    pub chunk_repredict_mode: Option<otoha_rt::config::ChunkRepredictMode>,
+    pub chunk_low_margin_threshold: Option<f32>,
+    pub beam_width: Option<usize>,
+    pub beam_prune_gap: Option<f32>,
+    pub beam_prune_gap_auto: Option<bool>,
+    pub max_segmentation_paths: Option<usize>,
+    pub second_sentence_margin: Option<f32>,
+    pub second_sentence_margin_auto: Option<bool>,
+    pub max_word_candidates: Option<usize>,
 }
 pub fn home() -> Option<PathBuf> {
     let root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
@@ -103,6 +121,21 @@ impl Preferences {
         if let Some(keys) = &self.punct_keys {
             cfg.punct_auto_commit_keys.clone_from(keys);
         }
+        let a = &self.advanced;
+        cfg.apply_patch(ConfigPatch {
+            chunk_grid_enabled: a.chunk_grid_enabled,
+            chunk_grid_trigger_key: a.chunk_grid_trigger_key.clone(),
+            chunk_repredict_mode: a.chunk_repredict_mode,
+            chunk_low_margin_threshold: a.chunk_low_margin_threshold,
+            beam_width: a.beam_width,
+            beam_prune_gap: a.beam_prune_gap,
+            beam_prune_gap_auto: a.beam_prune_gap_auto,
+            max_segmentation_paths: a.max_segmentation_paths,
+            second_sentence_margin: a.second_sentence_margin,
+            second_sentence_margin_auto: a.second_sentence_margin_auto,
+            max_word_candidates: a.max_word_candidates,
+            ..Default::default()
+        });
         cfg.sanitize();
         cfg
     }

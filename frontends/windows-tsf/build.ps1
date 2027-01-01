@@ -30,11 +30,11 @@ try {
     $bin = Join-Path $build 'Release'
     $engine = Join-Path $target 'release/examples/otoha-tsf-engine.exe'
     Copy-Item -LiteralPath $engine -Destination $bin -Force
-    & (Join-Path $PSScriptRoot 'build-studio.ps1') -BuildDir $build
     $dest = Join-Path $bin 'model.omp'
     if ($dest -ne $omp) { Copy-Item -LiteralPath $omp -Destination $dest -Force }
     & (Join-Path $bin 'otoha-tsf-engine.exe') --check
     if ($LASTEXITCODE) { throw '模型包校验或加载失败。' }
+    & (Join-Path $PSScriptRoot 'build-studio.ps1') -BuildDir $build
     ctest --test-dir $build -C Release --output-on-failure --no-tests=error
     if ($LASTEXITCODE) { throw 'Windows 前端测试失败。' }
     Write-Host "免注册试打程序位于 $bin\otoha-preview.exe"

@@ -45,3 +45,22 @@ pub fn pin(p: &session::PinnedChunkSpan) -> protocol::PinnedChunkSpan {
         explicit_pin: p.explicit_pin,
     }
 }
+
+pub fn config(cfg: &otoha_rt::config::RuntimeConfig, external: bool) -> session::MatrixConfig {
+    use session::{MatrixRepredictMode as Mode, MatrixTriggerKey as Key};
+    session::MatrixConfig {
+        chunk_grid_enabled: external && cfg.chunk_grid_enabled,
+        chunk_grid_trigger_key: match cfg.chunk_grid_trigger_key.as_str() {
+            "tab" => Key::Tab,
+            "shift_tab" => Key::ShiftTab,
+            "down" => Key::Down,
+            "off" => Key::Off,
+            _ => Key::CtrlDown,
+        },
+        chunk_repredict_mode: match cfg.chunk_repredict_mode {
+            otoha_rt::config::ChunkRepredictMode::Explicit => Mode::Explicit,
+            otoha_rt::config::ChunkRepredictMode::LockLeftAuto => Mode::LockLeftAuto,
+        },
+        ..Default::default()
+    }
+}
