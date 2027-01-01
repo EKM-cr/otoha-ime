@@ -555,6 +555,9 @@ fn serve(
     Ok(())
 }
 
+#[cfg(not(windows))]
+type PanelCallback = fn(&SessionFsm, [i32; 4], bool, &Preferences, bool);
+
 fn main() -> Result<()> {
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--worker")) {
@@ -570,7 +573,7 @@ fn main() -> Result<()> {
         None
     };
     #[cfg(not(windows))]
-    let popup: Option<fn(&SessionFsm, [i32; 4], bool, &Preferences, bool)> = None;
+    let popup: Option<PanelCallback> = None;
     let path = std::env::current_exe()?.with_file_name("model.omp");
     // 仅在打包时预展开同目录的归档。拒绝复用目标，防止混入旧模型的文件。
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--stage-model")) {
