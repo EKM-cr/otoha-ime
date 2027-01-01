@@ -10,6 +10,20 @@ BYTE mapKey(WPARAM key, bool composing, bool shift, bool bypass) {
   if (bypass) return 0;
   if (shift) {
     switch (key) {
+      case VK_TAB: return composing ? 0xa9 : 0;
+      case VK_RETURN: return composing ? 0xaa : 0;
+      case VK_OEM_PLUS: return composing ? '+' : 0;
+      case VK_OEM_MINUS: return '_';
+      case VK_OEM_4: return '{';
+      case VK_OEM_6: return '}';
+      case VK_OEM_COMMA: return '<';
+      case VK_OEM_PERIOD: return '>';
+      case '4': return '$';
+      case '5': return composing ? '%' : 0;
+      case '6': return '^';
+      case '8': return composing ? '*' : 0;
+      case '9': return '(';
+      case '0': return ')';
       case '1':
         return '!';
       case VK_OEM_1:
@@ -24,6 +38,11 @@ BYTE mapKey(WPARAM key, bool composing, bool shift, bool bypass) {
   }
   if (key >= 'A' && key <= 'Z') return static_cast<BYTE>(key - 'A' + 'a');
   switch (key) {
+    case VK_OEM_4: return '[';
+    case VK_OEM_6: return ']';
+    case VK_OEM_5: return '\\';
+    case VK_OEM_3: return '`';
+    case VK_OEM_PLUS: return '=';
     case VK_OEM_COMMA:
       return ',';
     case VK_OEM_PERIOD:
@@ -34,9 +53,9 @@ BYTE mapKey(WPARAM key, bool composing, bool shift, bool bypass) {
       return '\'';
   }
   if (!composing) return 0;
-  if (key >= '1' && key <= '9') return static_cast<BYTE>(key);
-  if (key >= VK_NUMPAD1 && key <= VK_NUMPAD9)
-    return static_cast<BYTE>(key - VK_NUMPAD1 + '1');
+  if (key >= '0' && key <= '9') return static_cast<BYTE>(key);
+  if (key >= VK_NUMPAD0 && key <= VK_NUMPAD9)
+    return static_cast<BYTE>(key - VK_NUMPAD0 + '0');
   switch (key) {
     case VK_LEFT:
       return 1;
@@ -64,8 +83,12 @@ BYTE mapKey(WPARAM key, bool composing, bool shift, bool bypass) {
       return 11;
     case VK_OEM_MINUS:
       return '-';
-    case VK_OEM_PLUS:
-      return '=';
+    case VK_ADD: return '+';
+    case VK_SUBTRACT: return '-';
+    case VK_MULTIPLY: return '*';
+    case VK_DIVIDE:
+    case VK_OEM_2: return '/';
+    case VK_DECIMAL: return '.';
     default:
       return 0;
   }
@@ -76,7 +99,22 @@ bool shortcutDown() {
   return down(VK_CONTROL) || down(VK_MENU) || down(VK_LWIN) || down(VK_RWIN);
 }
 
-BYTE translateKey(WPARAM key, bool composing) {
+BYTE translateKey(WPARAM key, bool composing, bool matrix) {
+  auto down = [](int vk) { return (GetKeyState(vk) & 0x8000) != 0; };
+  if (composing && down(VK_CONTROL) && !down(VK_MENU) && !down(VK_SHIFT) &&
+      !down(VK_LWIN) && !down(VK_RWIN) && !(GetKeyState(VK_CAPITAL) & 1)) {
+    switch (key) {
+      case VK_LEFT: return 0xa0;
+      case VK_RIGHT: return 0xa1;
+      case VK_BACK: return 0xa2;
+      case VK_DELETE: return 0xa3;
+      case VK_HOME: return 0xa4;
+      case VK_END: return 0xa5;
+      case VK_DOWN: return 0xa6;
+      case VK_UP: return matrix ? 0xa7 : 0;
+      case VK_OEM_PERIOD: return 0xa8;
+    }
+  }
   return mapKey(key, composing, (GetKeyState(VK_SHIFT) & 0x8000) != 0,
                 shortcutDown() || (GetKeyState(VK_CAPITAL) & 1));
 }
@@ -143,6 +181,7 @@ bool Engine::start(HMODULE module, bool panel, HWND wake) {
   if (click.value)
     command += L" " + std::to_wstring(reinterpret_cast<UINT_PTR>(wake)) +
                L" " + std::to_wstring(reinterpret_cast<UINT_PTR>(click.value));
+  command += L" --preferences";
   bool ok = UpdateProcThreadAttribute(
                 si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                 handles, sizeof(HANDLE) * (click.value ? 4 : 3), nullptr, nullptr) &&
@@ -164,7 +203,8 @@ void Engine::close() {
   if (clicks_) CloseHandle(clicks_);
   process_ = input_ = output_ = clicks_ = nullptr;
   frame_ = 0;
-  initialized_ = composing_ = false;
+  initialized_ = composing_ = matrix_ = false;
+  allowContext_ = false;
 }
 bool Engine::fail() {
   close();
@@ -206,6 +246,9 @@ bool Engine::ready(DWORD timeout) {
   if (!process_ || !read(magic, 4, timeout) ||
       memcmp(magic, panel_ ? "OTS3" : "OTS2", 4) != 0)
     return fail();
+  BYTE flags=0;
+  if (!read(&flags,1,timeout)) return fail();
+  allowContext_ = (flags & 1) != 0;
   initialized_ = true;
   return true;
 }
@@ -223,7 +266,7 @@ bool Engine::send(BYTE code, Result& reply, const BeforeCursor* context,
   BYTE* payload = request + offset;
   payload[0] = code;
   DWORD size = 1;
-  if (context && context->length && context->length <= BeforeCursor::limit &&
+  if (allowContext_ && context && context->length && context->length <= BeforeCursor::limit &&
       needsContext(code)) {
     payload[0] = 0xfe;
     payload[1] = code;
@@ -235,7 +278,8 @@ bool Engine::send(BYTE code, Result& reply, const BeforeCursor* context,
   bool written =
       WriteFile(input_, request, size, &sent, nullptr) && sent == size;
   SecureZeroMemory(request, sizeof(request));
-  if (!written || !read(&n, 2, 350) || n < 7 || n > 32766) return fail();
+  // 机器繁忙或长句整段重算时，避免把正常推理当成引擎退出。
+  if (!written || !read(&n, 2, 1200) || n < 7 || n > 32766) return fail();
   struct Frame {
     std::array<BYTE, 32768> bytes;
     ~Frame() { SecureZeroMemory(bytes.data(), bytes.size()); }
@@ -256,6 +300,7 @@ bool Engine::send(BYTE code, Result& reply, const BeforeCursor* context,
   if (pos != n) return fail();
   reply.consumed = (data.bytes[0] & 1) != 0;
   composing_ = panel_ ? (data.bytes[0] & 2) != 0 : !reply.preedit.empty();
+  matrix_ = (data.bytes[0] & 4) != 0;
   ++frame_;
   return true;
 }
@@ -271,9 +316,10 @@ BYTE Engine::takeClick() {
   memcpy(&frame, event, sizeof(frame));
   BYTE code = event[4];
   if (!composing_ || frame != frame_ ||
-      !(code == 5 || code == 6 || (code >= '1' && code <= '9')))
+      !(code == 5 || code == 6 || (code >= '1' && code <= '9') ||
+        (code == 0x90 && matrix_)))
     return 0;
-  return code;
+  return (code >= '1' && code <= '9') ? static_cast<BYTE>(0x81 + code - '1') : code;
 }
 void Engine::reset() noexcept {
   if (!initialized_) return;

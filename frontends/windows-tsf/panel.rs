@@ -4,6 +4,7 @@ use otoha_session::session_fsm::SessionFsm;
 use otoha_ui_renderer::{
     OtohaUiRenderer,
     layout::{CandidateInput, PanelSnapshot, RenderConfig},
+    matrix_layout::{MatrixCharColInput, MatrixChunkInput, MatrixHit, MatrixSnapshot, MatrixZone},
     tokens::ThemeMode,
 };
 use std::{
@@ -45,8 +46,96 @@ fn renderer() -> OtohaUiRenderer {
         .map(|file| fonts.join(file)),
     )
 }
-type Pending = Arc<Mutex<Option<(PanelSnapshot, [i32; 4], u32)>>>;
+type Pending = Arc<Mutex<Option<(PanelSnapshot, Option<MatrixSnapshot>, [i32; 4], u32)>>>;
 const WAKE: u32 = WM_APP + 0x341;
+
+// 单个引擎仅有一个输入会话。管道校验当前帧后才处理该格的坐标。
+static CLICK: Mutex<MatrixHit> = Mutex::new(MatrixHit::None);
+pub fn apply_click(
+    s: &mut SessionFsm,
+    cfg: &super::FsmConfig,
+) -> otoha_session::session_fsm::FsmOutcome {
+    use otoha_session::matrix_state::MatrixZone as Zone;
+    match std::mem::take(&mut *CLICK.lock().unwrap()) {
+        MatrixHit::HeaderRow0 { col_idx, .. } => {
+            s.matrix_click_cell(Zone::HeaderRow0, col_idx, 0, false)
+        }
+        MatrixHit::WordCell {
+            col_idx,
+            row_in_zone,
+            ..
+        } => s.matrix_click_cell(Zone::WordRows, col_idx, row_in_zone, false),
+        MatrixHit::CharCell {
+            col_idx,
+            row_in_zone,
+        } => s.matrix_click_cell(Zone::CharRows, col_idx, row_in_zone, false),
+        MatrixHit::ViewportPrev => s.on_key(super::key(1).unwrap(), cfg),
+        MatrixHit::ViewportNext => s.on_key(super::key(2).unwrap(), cfg),
+        hit => {
+            match hit {
+                MatrixHit::ColScrollUp { col_idx } => {
+                    s.matrix_scroll_col(col_idx, -1);
+                }
+                MatrixHit::ColScrollDown { col_idx } => {
+                    s.matrix_scroll_col(col_idx, 1);
+                }
+                _ => {}
+            }
+            otoha_session::session_fsm::FsmOutcome {
+                consumed: true,
+                ..Default::default()
+            }
+        }
+    }
+}
+fn matrix_snapshot(s: &SessionFsm, snap: &PanelSnapshot) -> Option<MatrixSnapshot> {
+    if !s.is_matrix_active() {
+        return None;
+    }
+    let state = s.matrix_state();
+    let m = state.matrix.as_ref()?;
+    Some(MatrixSnapshot {
+        preedit: snap.preedit.clone(),
+        preedit_cursor: snap.preedit_cursor,
+        chunks: m
+            .word_chunks
+            .iter()
+            .map(|w| MatrixChunkInput {
+                col_start: w.col_start,
+                col_end: w.col_end,
+                current_text: w.current_text.clone(),
+                min_margin: w.min_margin,
+                pinned: w.pinned,
+                explicit_pin: w.explicit_pin,
+                alt_words: w.alt_words.clone(),
+            })
+            .collect(),
+        char_cols: m
+            .char_columns
+            .iter()
+            .map(|c| MatrixCharColInput {
+                col_idx: c.col_idx,
+                current_char: c.current_char.clone(),
+                margin: c.margin,
+                pinned: c.pinned,
+                scroll_offset: state.char_col_scroll.get(c.col_idx).copied().unwrap_or(0),
+                alt_chars: c.alt_chars.clone(),
+            })
+            .collect(),
+        word_row_count: m.word_row_count,
+        visible_char_rows: otoha_session::matrix_state::VISIBLE_CHAR_ROWS,
+        focus_zone: match state.zone as u8 {
+            1 => MatrixZone::WordRows,
+            2 => MatrixZone::CharRows,
+            _ => MatrixZone::HeaderRow0,
+        },
+        focus_col_idx: state.col_idx,
+        focus_row_in_zone: state.row_in_zone,
+        low_margin_threshold: 0.35,
+        visible: true,
+        ..Default::default()
+    })
+}
 
 unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
@@ -58,6 +147,8 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
 
 #[derive(Default)]
 struct Pointer {
+    matrix: bool,
+    matrix_pressed: MatrixHit,
     frame: u32,
     scale: f32,
     prev: bool,
@@ -130,11 +221,10 @@ fn snapshot(s: &SessionFsm) -> PanelSnapshot {
             ghost_punct: None,
         })
         .collect();
+    let (preedit, cursor) = super::preedit(s);
     PanelSnapshot {
-        preedit: format!("{}{}", s.confirmed(), s.tail()),
-        preedit_cursor: Some(
-            s.confirmed().len() + s.cursor().saturating_sub(s.seg_start()).min(s.tail().len()),
-        ),
+        preedit,
+        preedit_cursor: Some(cursor),
         cursor_index: Some(s.page_offset()),
         page_index: Some(s.current_page() as i32),
         has_prev_page: start > 0,
@@ -145,9 +235,67 @@ fn snapshot(s: &SessionFsm) -> PanelSnapshot {
     }
 }
 
+// 单条候选也可能比屏幕宽。只折叠显示文字，保留与首选不同的部分和末尾，
+// 状态机中的上屏内容、光标与候选索引保持原样。
+fn fit(snap: &mut PanelSnapshot, width: f32, font: f32) {
+    let limit = ((width - 120.) / (font * 1.1)).floor().max(4.) as usize;
+    let Some(first) = snap.candidates.first().map(|c| c.text.clone()) else {
+        return;
+    };
+    for c in &mut snap.candidates {
+        let count = c.text.chars().count();
+        if count + c.comment.chars().count() + 2 > limit {
+            c.comment.clear();
+        }
+        if count <= limit {
+            continue;
+        }
+        let common = c
+            .text
+            .chars()
+            .zip(first.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let keep = limit - 2;
+        let start = common.saturating_sub(keep / 3).min(count - keep);
+        let mut shown = String::new();
+        if start > 0 {
+            shown.push('…');
+        }
+        shown.extend(c.text.chars().skip(start).take(keep));
+        if start + keep < count {
+            shown.push('…');
+        }
+        c.text = shown;
+        c.underline_end = 0;
+    }
+}
+
 // 只有一个待绘制快照。消息不带文本和指针，慢帧不会让推理线程等待。
 pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4])> {
     let listener = Listener::from_args();
+    let prefs = super::Preferences::read();
+    let zoom = if prefs.scale == 0 {
+        1.
+    } else {
+        prefs.scale.clamp(75, 150) as f32 / 100.
+    };
+    let font = if prefs.font_size == 0 {
+        17.5
+    } else {
+        prefs.font_size.clamp(12, 24) as f32
+    };
+    let max_width = if prefs.width == 0 {
+        800.
+    } else {
+        prefs.width.clamp(360, 1280) as f32
+    };
+    let theme = match prefs.theme.as_str() {
+        "dark" => ThemeMode::Dark,
+        "sakura_dark" => ThemeMode::SakuraDark,
+        "sakura_light" => ThemeMode::SakuraLight,
+        _ => ThemeMode::Light,
+    };
     let pending: Pending = Arc::default();
     let next = pending.clone();
     let (tx, rx) = mpsc::sync_channel(1);
@@ -196,6 +344,7 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4])> {
                     return;
                 }
                 let mut ui = renderer();
+                ui.set_wrap_candidates(true);
                 let mut surface = Surface::default();
                 let mut pointer = Pointer::default();
                 let mut position = POINT { x: 0, y: 0 };
@@ -212,16 +361,30 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4])> {
                         if pointer.scale == 0. || next.lock().unwrap().is_some() {
                             continue;
                         }
+                        let mut cell = MatrixHit::None;
                         let hit = if msg.message == WM_MOUSELEAVE {
                             pointer.pressed = None;
+                            pointer.matrix_pressed = MatrixHit::None;
                             -1
                         } else {
                             let x = msg.lParam as i16 as f32 / pointer.scale;
                             let y = (msg.lParam >> 16) as i16 as f32 / pointer.scale;
+                            cell = ui.matrix_hit_test(x, y);
                             ui.hit_test(x, y)
                         };
                         if matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONUP) {
-                            if let Some(code) = pointer.button(msg.message == WM_LBUTTONDOWN, hit) {
+                            if pointer.matrix {
+                                if msg.message == WM_LBUTTONDOWN {
+                                    pointer.matrix_pressed = cell;
+                                } else if std::mem::take(&mut pointer.matrix_pressed) == cell
+                                    && cell != MatrixHit::None
+                                {
+                                    *CLICK.lock().unwrap() = cell;
+                                    host.send(pointer.frame, 0x90);
+                                }
+                            } else if let Some(code) =
+                                pointer.button(msg.message == WM_LBUTTONDOWN, hit)
+                            {
                                 host.send(pointer.frame, code);
                             }
                             continue;
@@ -235,7 +398,7 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4])> {
                             });
                             SetCursor(LoadCursorW(
                                 null_mut(),
-                                if pointer.action(hit).is_some() {
+                                if pointer.action(hit).is_some() || cell != MatrixHit::None {
                                     IDC_HAND
                                 } else {
                                     IDC_ARROW
@@ -243,7 +406,12 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4])> {
                             ));
                         }
                         let time = since.elapsed().as_millis() as u64;
-                        if ui.set_hover_at(hit, time) {
+                        let changed = if pointer.matrix {
+                            ui.matrix_set_hover_at(cell, time)
+                        } else {
+                            ui.set_hover_at(hit, time)
+                        };
+                        if changed {
                             let m = ui.measure(time);
                             if surface.draw(&mut ui, m.buffer_w, m.buffer_h, time)
                                 && next.lock().unwrap().is_none()
@@ -257,7 +425,7 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4])> {
                         DispatchMessageW(&msg);
                         continue;
                     }
-                    let Some((snap, [left, top, right, bottom], frame)) =
+                    let Some((mut snap, grid, [left, top, right, bottom], frame)) =
                         next.lock().unwrap().take()
                     else {
                         continue;
@@ -284,19 +452,26 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4])> {
                     let wa = info.rcWork;
                     let (mut dpi, mut dy) = (96, 96);
                     GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy);
-                    let scale = (dpi as f32 / 96.).clamp(0.75, 4.);
+                    let scale = (dpi as f32 / 96. * zoom).clamp(0.75, 4.);
+                    let width_cap =
+                        ((wa.right - wa.left) as f32 / scale - 48.).clamp(200., max_width);
+                    fit(&mut snap, width_cap, font);
                     ui.set_config(RenderConfig {
-                        theme: ThemeMode::Light,
+                        theme,
                         reduced_motion: true,
+                        font_size_px: font,
                         scale_factor: scale,
-                        max_logical_w: ((wa.right - wa.left) as f32 / scale - 48.)
-                            .clamp(160., 920.),
-                        ..Default::default()
+                        max_logical_w: width_cap,
                     });
                     let time = since.elapsed().as_millis() as u64;
                     let (prev, more) = (snap.has_prev_page, snap.has_next_page);
                     ui.set_hover_at(-1, time);
-                    ui.update_snapshot(snap, time);
+                    let matrix = grid.is_some();
+                    if let Some(grid) = grid {
+                        ui.update_matrix(grid, time);
+                    } else {
+                        ui.update_snapshot(snap, time);
+                    }
                     let m = ui.measure(time);
                     let (width, height) = (m.buffer_w, m.buffer_h);
                     if m.visible == 0 || !surface.draw(&mut ui, width, height, time) {
@@ -318,11 +493,18 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4])> {
                     let y = if below + height as i32 <= wa.bottom {
                         below
                     } else {
-                        (top - height as i32 - gap + ay).max(wa.top - ay)
+                        let above = top - height as i32 - gap + ay;
+                        if above < wa.top - ay && wa.bottom - bottom > top - wa.top {
+                            (wa.bottom - height as i32).max(wa.top - ay)
+                        } else {
+                            above.max(wa.top - ay)
+                        }
                     };
                     position = POINT { x, y };
                     if surface.show(hwnd, &position, width, height) {
                         pointer = Pointer {
+                            matrix,
+                            matrix_pressed: MatrixHit::None,
                             frame,
                             scale,
                             prev,
@@ -342,10 +524,11 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4])> {
     Ok(move |session: &SessionFsm, caret| {
         frame = frame.wrapping_add(1);
         let snap = snapshot(session);
+        let grid = matrix_snapshot(session, &snap);
         let wake = pending
             .lock()
             .unwrap()
-            .replace((snap, caret, frame))
+            .replace((snap, grid, caret, frame))
             .is_none();
         if wake {
             // 线程消息只唤醒本进程的绘制线程。
@@ -455,6 +638,53 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn long_candidates_fit_and_stay_clickable() {
+        let mut ui = renderer();
+        let mut snap = PanelSnapshot {
+            visible: true,
+            preedit: "a".repeat(256),
+            preedit_cursor: Some(256),
+            cursor_index: Some(0),
+            candidates: (0..9)
+                .map(|i| CandidateInput {
+                    label: (i + 1).to_string(),
+                    text: format!("{}{i}", "长".repeat(255)),
+                    comment: String::new(),
+                    underline_start: 0,
+                    underline_end: 0,
+                    ghost_punct: None,
+                })
+                .collect(),
+            has_next_page: true,
+            ..Default::default()
+        };
+        ui.set_config(RenderConfig {
+            reduced_motion: true,
+            scale_factor: 2.,
+            font_size_px: 18.,
+            max_logical_w: 600.,
+            ..Default::default()
+        });
+        ui.update_snapshot(snap.clone(), 0);
+        let old = ui.measure(0).buffer_w;
+        assert!(old > 8192);
+        ui.set_wrap_candidates(true);
+        fit(&mut snap, 600., 18.);
+        assert!(snap.candidates[8].text.ends_with('8'));
+        ui.update_snapshot(snap, 10);
+        let m = ui.measure(10);
+        eprintln!("width {old} -> {}x{}", m.buffer_w, m.buffer_h);
+        assert!(m.visible != 0 && m.buffer_w <= 1260 && m.buffer_h < 1100);
+        assert!(Surface::default().draw(&mut ui, m.buffer_w, m.buffer_h, 10));
+        let mut hits = std::collections::BTreeSet::new();
+        for x in (0..m.buffer_w).step_by(10) {
+            for y in (0..m.buffer_h).step_by(10) {
+                hits.insert(ui.hit_test(x as f32 / 2., y as f32 / 2.));
+            }
+        }
+        assert!((0..9).all(|i| hits.contains(&i)) && hits.contains(&-3));
+    }
     #[test]
     fn clicks_require_same_enabled_target() {
         let mut p = Pointer {

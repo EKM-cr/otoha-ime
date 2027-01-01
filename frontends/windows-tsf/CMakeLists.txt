@@ -19,6 +19,9 @@ if(BUILD_TESTING)
   add_test(NAME offline-input COMMAND otoha-smoke)
   add_test(NAME preview-columns COMMAND otoha-preview --self-test)
   set_tests_properties(offline-input preview-columns PROPERTIES TIMEOUT 30)
+  # 固定测试使用默认方案，不加载开发者的个人短语或双拼配置。
+  set_tests_properties(offline-input preview-columns PROPERTIES
+    ENVIRONMENT "LOCALAPPDATA=${CMAKE_CURRENT_BINARY_DIR}/test-local")
 endif()
 
 add_library(otoha-tsf SHARED service.cpp registration.cpp otoha.def)

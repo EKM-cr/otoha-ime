@@ -21,12 +21,14 @@ struct BeforeCursor {
 
 inline bool needsContext(BYTE code) {
   return (code >= 'a' && code <= 'z') || code == '\'' || code == VK_BACK ||
-         code == VK_TAB || code == 7;
+         code == VK_TAB || code == 7 || code == ';' || code == '.' ||
+         code == ':' || code == 0xa2 || code == 0xa3 || code == 0xa6 ||
+         code == 0xa9 || code == 0x90;
 }
 
 // 仅翻译当前输入法需要的按键。零表示交回宿主。
 BYTE mapKey(WPARAM key, bool composing, bool shift, bool bypass);
-BYTE translateKey(WPARAM key, bool composing);
+BYTE translateKey(WPARAM key, bool composing, bool matrix = false);
 std::wstring modulePath(HMODULE module);
 
 // 只在松开时确认单击。组合键、按键重复和失焦都不能造成额外切换。
@@ -71,6 +73,8 @@ class Engine {
   void reset() noexcept;
   void close();
   bool composing() const { return composing_; }
+  bool contextAllowed() const { return initialized_ && allowContext_; }
+  bool matrix() const { return matrix_; }
 
  private:
   bool read(void* dst, DWORD length, DWORD timeout);
@@ -78,6 +82,7 @@ class Engine {
   HANDLE process_ = nullptr, input_ = nullptr, output_ = nullptr;
   HANDLE clicks_ = nullptr;
   DWORD frame_ = 0;
-  bool initialized_ = false, composing_ = false, panel_ = false;
+  bool initialized_ = false, composing_ = false, panel_ = false, matrix_ = false;
+  bool allowContext_ = false;
 };
 }  // namespace otoha

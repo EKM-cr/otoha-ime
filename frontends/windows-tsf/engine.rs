@@ -2,7 +2,7 @@
 //! 许可证：GPL-3.0-or-later
 use anyhow::{Result, ensure};
 use otoha_rt::{
-    composer::{ComposeLruCache, EmptyUserPhrases, run_compose},
+    composer::{ComposeLruCache, run_compose},
     config::RuntimeConfig,
     inference::LoadedPack,
     omp_archive::StagedModelDir,
@@ -20,11 +20,15 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+mod matrix;
 #[cfg(windows)]
 mod panel;
+mod preferences;
 mod window;
+use preferences::Preferences;
 
 struct Engine {
+    prefs: Preferences,
     pack: LoadedPack,
     pinyin: PinyinEngine,
     cfg: RuntimeConfig,
@@ -35,17 +39,44 @@ impl Engine {
     fn load(path: &Path) -> Result<Self> {
         let staged = StagedModelDir::open_for_check(path)?;
         let mut pack = LoadedPack::load(staged.path())?;
-        let pinyin = PinyinEngine::build(&pack.lexicon, builtin_double_pinyin_defs()[0].clone());
+        let prefs = Preferences::read();
+        let custom = preferences::home()
+            .map(|dir| dir.join("custom_double_pinyin.json"))
+            .filter(|file| {
+                prefs.scheme == "custom"
+                    && file
+                        .metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() < 65536)
+            })
+            .map(|file| otoha_rt::pinyin::load_custom_double_pinyin(&file))
+            .unwrap_or_else(|| builtin_double_pinyin_defs().remove(0));
+        let pinyin = PinyinEngine::build(&pack.lexicon, custom);
         let mut cfg = RuntimeConfig {
             learning_enabled: false,
             stats_enabled: false,
             auto_app_mode_enabled: false,
-            context_disambiguation_enabled: true,
+            context_disambiguation_enabled: !prefs.no_context,
+            input_scheme: if prefs.scheme.is_empty() {
+                "full_pinyin".into()
+            } else {
+                prefs.scheme.clone()
+            },
+            traditional_chinese: prefs.traditional,
+            candidate_page_size: prefs.size() as usize,
+            typo_1edit_enabled: prefs.typo,
+            fuzzy_pinyin_mask: prefs.fuzzy & 2047,
+            candidate_underline: !prefs.no_underline,
+            double_pinyin_preedit_mode: if prefs.compact {
+                "compact".into()
+            } else {
+                "expanded".into()
+            },
             ..Default::default()
         };
         cfg.sanitize();
         pack.model.apply_runtime_config(&cfg);
         Ok(Self {
+            prefs,
             pack,
             pinyin,
             cfg,
@@ -61,7 +92,35 @@ impl Engine {
         context: Option<String>,
     ) {
         let (cycle_index, allow_hint) = fsm.prepare_compose_request(cycle, cfg);
-        let (cut, prefix) = self.windows.select(fsm, cycle);
+        // 明确的等号入口不与普通拼音抢首选，也能直接输入日期等关键词。
+        if cfg.tools_calculator
+            && fsm.seg_start() == 0
+            && let Some(name) = fsm.raw().strip_prefix('=')
+            && matches!(
+                name,
+                "date" | "time" | "datetime" | "timestamp" | "utc" | "lunar" | "uuid" | "hex"
+            )
+        {
+            let items = otoha_rt::tools::evaluate_tools(name, &self.cfg.tools_enabled)
+                .into_iter()
+                .map(|v| FsmCandidate {
+                    canonical_text: v.text.clone(),
+                    text: v.text,
+                    preedit: fsm.raw().into(),
+                    comment: v.comment,
+                    source: "otoha_tool".into(),
+                    end: fsm.raw().len(),
+                    ..Default::default()
+                })
+                .collect();
+            fsm.apply_compose_response(None, None, items, 0, false, 0, false, cfg);
+            return;
+        }
+        let full = self.prefs.no_windows
+            || self.cfg.input_scheme != "full_pinyin"
+            || fsm.is_matrix_active()
+            || !fsm.pinned_spans().is_empty();
+        let (cut, prefix) = self.windows.select(fsm, cycle || full);
         let mut req = ComposeRequest {
             version: VERSION,
             request: 1,
@@ -70,13 +129,13 @@ impl Engine {
             full_raw: fsm.raw().into(),
             seg_start: fsm.seg_start() + cut,
             confirmed: format!("{}{prefix}", fsm.confirmed()),
-            scheme: Some("full_pinyin".into()),
+            scheme: Some(self.cfg.input_scheme.clone()),
             cycle_index,
             allow_hint,
             client_config_version: 0,
             context_before_cursor: context,
-            want_matrix: false,
-            pinned_spans: Vec::new(),
+            want_matrix: fsm.want_matrix(),
+            pinned_spans: fsm.pinned_spans().iter().map(matrix::pin).collect(),
             app: None,
             trace_context: None,
         };
@@ -90,7 +149,7 @@ impl Engine {
             &self.pinyin,
             &self.pack.rules,
             &self.pack.policy,
-            &EmptyUserPhrases,
+            &self.prefs,
             None,
             &mut ComposeLruCache::new(0),
             &mut HashMap::new(),
@@ -116,7 +175,8 @@ impl Engine {
             }
         }
         let display = out.display_preedit.as_deref().unwrap_or("");
-        if !cycle
+        if !full
+            && !cycle
             && !out.is_partial
             && out.sentence_count > 0
             && let Some(top) = out.candidates.first()
@@ -140,7 +200,11 @@ impl Engine {
                 source: c.source,
                 start: c.start,
                 end: c.end,
-                underline_bytes: c.underline_bytes,
+                underline_bytes: if self.prefs.no_underline {
+                    0
+                } else {
+                    c.underline_bytes
+                },
                 ..Default::default()
             })
             .collect();
@@ -149,16 +213,51 @@ impl Engine {
             out.prev_syllable_cut,
             candidates,
             out.sentence_count,
-            false,
-            0,
+            out.hint_eligible,
+            out.hint_delay_ms as i32,
             cycle,
             cfg,
         );
+        if req.want_matrix {
+            if let Some(m) = out.matrix.filter(|m| !m.char_columns.is_empty()) {
+                fsm.apply_matrix_payload(matrix::payload(m));
+            } else {
+                fsm.matrix_collapse();
+            }
+        }
     }
 }
 
 // 可打印键按 ASCII 传输，非打印键占用控制区。零表示只清空会话。
 fn key(code: u8) -> Option<FsmKeyEvent> {
+    use otoha_session::session_fsm::{FSM_MOD_CTRL, FSM_MOD_SHIFT};
+    if (0xa0..=0xa8).contains(&code) {
+        let k = [
+            Key::Left,
+            Key::Right,
+            Key::BackSpace,
+            Key::Delete,
+            Key::Home,
+            Key::End,
+            Key::Down,
+            Key::Up,
+            Key::Ascii,
+        ][(code - 0xa0) as usize];
+        return Some(FsmKeyEvent::new(
+            k,
+            if code == 0xa8 { b'.' } else { 0 },
+            FSM_MOD_CTRL,
+            0,
+        ));
+    }
+    if code == 0xa9 || code == 0xaa {
+        return Some(FsmKeyEvent::new(
+            if code == 0xa9 { Key::Tab } else { Key::Return },
+            0,
+            FSM_MOD_SHIFT,
+            0,
+        ));
+    }
     let k = match code {
         1 => Key::Left,
         2 => Key::Right,
@@ -185,14 +284,24 @@ fn key(code: u8) -> Option<FsmKeyEvent> {
     ))
 }
 
+fn preedit(s: &SessionFsm) -> (String, usize) {
+    let (tail, pos, _) = otoha_session::text::compute_preedit_display_and_cursor(
+        s.tail().as_bytes(),
+        s.display_preedit().as_bytes(),
+        s.cursor().saturating_sub(s.seg_start()),
+    );
+    (
+        format!("{}{}", s.confirmed(), String::from_utf8_lossy(tail)),
+        s.confirmed().len() + pos,
+    )
+}
 // 一个回复只有一个写入者。长度按字节计，文本为三个带长度的 UTF-16LE 字段。
 fn frame(s: &SessionFsm, consumed: bool, external: bool) -> Result<Zeroizing<Vec<u8>>> {
     let mut panel = Zeroizing::new(String::new());
     let mut preedit = Zeroizing::new(String::new());
     if !external && s.is_composing() {
-        preedit.push_str(s.confirmed());
-        let cursor = s.cursor().saturating_sub(s.seg_start()).min(s.tail().len());
-        let (left, right) = s.tail().split_at(cursor);
+        let (formatted, cursor) = self::preedit(s);
+        let (left, right) = formatted.split_at(cursor);
         preedit.push_str(left);
         preedit.push('│');
         preedit.push_str(right);
@@ -212,7 +321,9 @@ fn frame(s: &SessionFsm, consumed: bool, external: bool) -> Result<Zeroizing<Vec
             panel.push_str(&c.text);
         }
     }
-    let flags = u8::from(consumed) | (u8::from(external && s.is_composing()) << 1);
+    let flags = u8::from(consumed)
+        | (u8::from(external && s.is_composing()) << 1)
+        | (u8::from(s.is_matrix_active()) << 2);
     let mut buf = Zeroizing::new(vec![0, 0, flags]);
     for text in [&s.last_commit().commit_text, &*preedit, &*panel] {
         let len = u16::try_from(text.encode_utf16().count())?;
@@ -234,7 +345,10 @@ fn read_context(input: &mut impl Read, code: &mut u8) -> Result<Option<String>> 
     input.read_exact(&mut header)?;
     *code = header[0];
     let len = header[1] as usize;
-    ensure!(len <= 64 && key(*code).is_some(), "输入帧无效");
+    ensure!(
+        len <= 64 && (key(*code).is_some() || *code == 0x90),
+        "输入帧无效"
+    );
     let mut bytes = Zeroizing::new([0u8; 128]);
     input.read_exact(&mut bytes[..2 * len])?;
     let mut units = bytes[..2 * len]
@@ -257,12 +371,23 @@ fn serve(
     mut publish: Option<impl FnMut(&SessionFsm, [i32; 4])>,
 ) -> Result<()> {
     let mut session = SessionFsm::new();
+    session.ascii_punct = engine.prefs.ascii_punct;
+    let external = publish.is_some();
+    session.set_matrix_config(otoha_session::matrix_state::MatrixConfig {
+        chunk_grid_enabled: external,
+        ..Default::default()
+    });
     let cfg = FsmConfig {
-        tools_calculator: false,
-        tools_unicode: false,
+        tools_calculator: !engine.prefs.no_tools,
+        tools_unicode: !engine.prefs.no_tools,
+        comma_period_paging: engine.prefs.comma_paging,
+        brace_punct_mode: engine.prefs.brace.min(2),
+        page_size: if external { engine.prefs.size() } else { 5 },
+        scheme_uses_semicolon: engine
+            .pinyin
+            .scheme_uses_semicolon(&engine.cfg.input_scheme),
         ..Default::default()
     };
-    let external = publish.is_some();
     let use_context = external
         || std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--context"));
     output.write_all(if external {
@@ -272,6 +397,10 @@ fn serve(
     } else {
         b"OTS1"
     })?;
+    // 仅新客户端请求此字节，旧进程仍可用原有握手。关闭消歧时宿主跳过读取。
+    if std::env::args_os().any(|a| a == "--preferences") {
+        output.write_all(&[u8::from(!engine.prefs.no_context)])?;
+    }
     output.flush()?;
     let mut code = [0];
     loop {
@@ -294,21 +423,52 @@ fn serve(
         } else {
             None
         });
-        let consumed = if let Some(ev) = key(code[0]) {
-            if session.raw().len() >= 256 && (code[0].is_ascii_lowercase() || code[0] == b'\'') {
-                // 编码已满时保留待选内容，仍允许退格、撤销与选词。
-                true
-            } else {
-                let action = session.on_key(ev, &cfg);
-                if action.need_compose {
-                    engine.compose(&mut session, &cfg, action.is_cycle_or_hint, context.take());
-                }
-                action.consumed
+        if engine.prefs.no_context {
+            context.zeroize();
+        }
+        let k = code[0];
+        if !session.is_composing() && matches!(k, b'.' | b':') {
+            session.last_key_was_digit = context
+                .as_deref()
+                .is_some_and(|s| s.ends_with(|c: char| c.is_ascii_digit()));
+        }
+        let action = match k {
+            // 工具模式的数字键用于输入数值，点击必须直接选中对应候选。
+            0x81..=0x89 if session.is_composing() && !session.is_matrix_active() => session
+                .select_candidate(
+                    session.current_page() * session.page_size() + (k - 0x81) as usize,
+                    "",
+                    false,
+                ),
+            #[cfg(windows)]
+            0x90 if session.is_matrix_active() => panel::apply_click(&mut session, &cfg),
+            0xab if session.is_composing() => {
+                session.matrix_collapse();
+                session.on_key(key(13).unwrap(), &cfg)
             }
-        } else {
-            session.clear_privacy_and_quotes();
-            false
+            // 编码达到上限仍允许翻页、退格与提交。
+            33..=126
+                if session.raw().len() >= 256
+                    && (k.is_ascii_lowercase()
+                        || matches!(k, b'\'' | b';')
+                        || session.raw().starts_with('=')
+                        || session.raw().starts_with("u+")) =>
+            {
+                session.on_key(FsmKeyEvent::new(Key::Other, 0, 0, 0), &cfg)
+            }
+            _ => {
+                if let Some(ev) = key(k) {
+                    session.on_key(ev, &cfg)
+                } else {
+                    session.clear_privacy_and_quotes();
+                    Default::default()
+                }
+            }
         };
+        if action.need_compose {
+            engine.compose(&mut session, &cfg, action.is_cycle_or_hint, context.take());
+        }
+        let consumed = action.consumed;
         if !session.is_composing() {
             engine.windows.clear();
             engine.pack.model.clear_all_context_caches();

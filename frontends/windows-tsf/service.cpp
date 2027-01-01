@@ -396,7 +396,7 @@ class Service final : public ITfTextInputProcessorEx,
     *eat =
         (InputMode::shift(w)
              ? !shortcutDown()
-             : !mode_.english() && translateKey(w, engine_.composing()) != 0) &&
+             : !mode_.english() && translateKey(w, engine_.composing(),engine_.matrix()) != 0) &&
         !disabled(ctx);
     return S_OK;
   }
@@ -411,7 +411,7 @@ class Service final : public ITfTextInputProcessorEx,
     }
     mode_.cancel();
     if (mode_.english()) return S_OK;
-    BYTE code = translateKey(w, engine_.composing());
+    BYTE code = translateKey(w, engine_.composing(),engine_.matrix());
     if (code) *eat = dispatch(ctx, code);
     return S_OK;
   }
@@ -427,14 +427,13 @@ class Service final : public ITfTextInputProcessorEx,
       GetCursorPos(&pt);
       RECT rect = mouse ? anchor_ : RECT{pt.x, pt.y, pt.x, pt.y};
       BeforeCursor before;
-      if (disabled(ctx) ||
-          !edit(ctx, id_, {}, rect, needsContext(code) ? &before : nullptr)) {
+      if (disabled(ctx) || !engine_.start(module,true,wake_) || !engine_.ready(2000) ||
+          !edit(ctx, id_, {}, rect, engine_.contextAllowed() && needsContext(code) ? &before : nullptr)) {
         reset();
         return false;
       }
       Result out;
-      if (!engine_.start(module, true, wake_) ||
-          !engine_.send(code, out, &before, &rect)) {
+      if (!engine_.send(code, out, &before, &rect)) {
         reset();
         return false;
       }
@@ -463,7 +462,7 @@ class Service final : public ITfTextInputProcessorEx,
     *eat = FALSE;
     if (!mode_.release(w, !shortcutDown()) || disabled(ctx)) return S_OK;
     // 交给引擎提交已编辑的原文，不向宿主发送回车。
-    if (engine_.composing() && !dispatch(ctx, VK_RETURN)) return S_OK;
+    if (engine_.composing() && !dispatch(ctx, engine_.matrix() ? 0xab : VK_RETURN)) return S_OK;
     mode_.toggle();
     *eat = TRUE;
     return S_OK;

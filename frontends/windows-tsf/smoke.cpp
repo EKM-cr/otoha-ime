@@ -31,8 +31,14 @@ int main() {
   CHECK(!mapKey(VK_RETURN, false, false, false));
   CHECK(mapKey(VK_SPACE, true, false, false) == 32);
   CHECK(mapKey('N', false, false, false) == 'n');
+  CHECK(mapKey(VK_OEM_PLUS,false,false,false)=='=');
+  CHECK(mapKey(VK_OEM_PLUS,true,true,false)=='+');
+  CHECK(mapKey(VK_TAB,true,true,false)==0xa9);
+  CHECK(!mapKey(VK_TAB,false,true,false));
+  CHECK(!mapKey(VK_OEM_PLUS,false,false,true));
   Engine engine;
   CHECK(engine.start(nullptr) && engine.ready(15000));
+  CHECK(engine.contextAllowed());
   Result r;
   auto enter = [&](const std::string& keys) {
     for (auto c : keys)
@@ -42,6 +48,21 @@ int main() {
   CHECK(enter("nihao") && !r.preedit.empty() && !r.candidates.empty());
   CHECK(enter(" ") && !r.commit.empty() && !engine.composing());
   CHECK(enter("zhongguo1") && !r.commit.empty());
+  CHECK(enter("=1+2*3 ") && r.commit==L"7");
+  CHECK(enter("=37c>f ") && r.commit==L"98.6 °F");
+  CHECK(enter("=fh1") && r.commit==L"「");
+  CHECK(enter("=date ") && r.commit.size()==10 && r.commit[4]=='-');
+  CHECK(enter("u+4e2d ") && r.commit==L"中");
+  CHECK(enter("u+1f600\x81") && r.commit==L"😀");
+  CHECK(enter("nihao[") && r.commit==L"你");
+  CHECK(enter("nihao]") && r.commit==L"好");
+  CHECK(enter("nihao\xa2\r") && r.commit==L"ni");
+  CHECK(enter("nihao\xa0" "a\r") && r.commit==L"niahao");
+  BeforeCursor number;
+  number.text[0]='3';
+  number.length=1;
+  CHECK(engine.send('.',r,&number) && r.commit==L".");
+  CHECK(engine.send(':',r,&number) && r.commit==L":");
   CHECK(enter("nihaop\b\r") && r.commit == L"nihao");
   CHECK(enter("hanyu\x1b") && r.commit.empty() && !engine.composing());
   CHECK(enter("ceshi,") && !r.commit.empty() && r.commit.back() == L'，');

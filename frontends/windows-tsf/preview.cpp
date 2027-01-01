@@ -239,7 +239,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
       if (key) {
         otoha::Result r;
         otoha::BeforeCursor before;
-        if (otoha::needsContext(key)) {
+        if (p.engine.contextAllowed() && otoha::needsContext(key)) {
           CHARRANGE selection{};
           SendMessageW(p.left, EM_EXGETSEL, 0,
                        reinterpret_cast<LPARAM>(&selection));
