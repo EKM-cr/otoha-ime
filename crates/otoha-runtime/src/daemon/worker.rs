@@ -159,6 +159,7 @@ pub fn spawn_inference_worker(
                             canonical_text: None,
                             learned_pinyin_key: None,
                             learned_word: None,
+                            punctuated_text: None,
                         };
                         send_json(
                             &job.sink,
@@ -184,6 +185,7 @@ pub fn spawn_inference_worker(
                                 },
                                 model_version: Some(meta.model_version),
                                 vocabulary_version: Some(meta.vocabulary_version),
+                                matrix: None,
                             },
                         );
                     }
@@ -245,6 +247,7 @@ pub fn spawn_inference_worker(
                                 },
                                 model_version: Some(meta.model_version),
                                 vocabulary_version: Some(meta.vocabulary_version),
+                                matrix: None,
                             },
                         );
                         continue;
@@ -259,6 +262,9 @@ pub fn spawn_inference_worker(
                     let rule_stack = shared.active_rule_stack.read().unwrap().clone();
                     let mut lru = shared.cache.lock().unwrap();
                     let mut sess_map = shared.compose_sessions.lock().unwrap();
+                    // 解码预算从真正开始推理计时，避免在队列中等待被抢占旧任务收尾的时间吃掉本键预算；
+                    // 端到端遥测 `elapsed_ms` 仍按 `job.received_at` 统计。
+                    let decode_started_at = Instant::now();
                     let outcome = run_compose_with_extensions(
                         req,
                         &cfg,
@@ -274,7 +280,7 @@ pub fn spawn_inference_worker(
                         Some(rule_stack.as_ref()),
                         &mut lru,
                         &mut sess_map,
-                        job.received_at,
+                        decode_started_at,
                         &|| job.is_cancelled(),
                     );
                     drop(sess_map);
@@ -354,6 +360,7 @@ pub fn spawn_inference_worker(
                             },
                             model_version: Some(meta.model_version),
                             vocabulary_version: Some(meta.vocabulary_version),
+                            matrix: outcome.matrix,
                         },
                     );
                     if outcome.ran_neural && stats_active && !job.private {
@@ -376,6 +383,7 @@ pub fn spawn_inference_worker(
                     let mut ran_multipath = false;
                     let mut steps_total = 0u64;
                     let mut steps_pruned = 0u64;
+                    let decode_started_at = Instant::now();
                     let predict_one = |model: &mut Model,
                                        session_id: u64,
                                        effective_ctx: Option<&str>,
@@ -409,7 +417,7 @@ pub fn spawn_inference_worker(
                             py,
                             prefix,
                             None,
-                            || job.is_cancelled() || job.received_at.elapsed() > budget,
+                            || job.is_cancelled() || decode_started_at.elapsed() > budget,
                         )?;
                         *st += out.beam_steps_total;
                         *sp += out.beam_steps_pruned;
@@ -422,6 +430,11 @@ pub fn spawn_inference_worker(
                         Ok(out.hypotheses)
                     };
 
+                    let primary_budget = if cfg!(debug_assertions) {
+                        Duration::from_millis(1000)
+                    } else {
+                        Duration::from_millis(500)
+                    };
                     let predicted = validate(req, active_model.manifest.config.max_length).and_then(
                         |_| {
                             let primary_t0 = Instant::now();
@@ -432,7 +445,7 @@ pub fn spawn_inference_worker(
                                 &req.pinyin,
                                 req.prefix.as_deref(),
                                 job.private,
-                                Duration::from_millis(120),
+                                primary_budget,
                                 &mut any_cache_hit,
                                 &mut all_cache_hit,
                                 &mut steps_total,
@@ -454,7 +467,7 @@ pub fn spawn_inference_worker(
                                 if alt.len() > primary_len && primary_score >= mp_threshold {
                                     continue;
                                 }
-                                let elapsed_total = job.received_at.elapsed();
+                                let elapsed_total = decode_started_at.elapsed();
                                 if job.is_cancelled()
                                     || elapsed_total >= alt_budget
                                     || elapsed_total.saturating_add(primary_ms) > alt_budget

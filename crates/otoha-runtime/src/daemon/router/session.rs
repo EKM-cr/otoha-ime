@@ -121,6 +121,7 @@ pub(super) fn handle_compose<W: Write + Send + 'static>(
                 },
                 model_version: Some(meta.model_version),
                 vocabulary_version: Some(meta.vocabulary_version),
+                matrix: None,
             },
         );
         return;
@@ -158,6 +159,7 @@ pub(super) fn handle_compose<W: Write + Send + 'static>(
                 },
                 model_version: Some(meta.model_version),
                 vocabulary_version: Some(meta.vocabulary_version),
+                matrix: None,
             },
         );
         return;

@@ -153,6 +153,7 @@ pub struct ActivePack {
     pub rules: LexiconRulesOverlay,
     pub policy: LexiconPolicy,
     pub recommended_decoding: Option<RecommendedDecoding>,
+    pub supports_auto_punct: bool,
 }
 
 pub struct ModelSwap {
@@ -188,6 +189,7 @@ pub fn build_active_meta(model_id: String, model: &Model) -> Result<ActiveModelM
         format_version: 2,
         step: model.manifest.step,
         inference_backend: model.backend_name().to_owned(),
+        supports_dag: model.is_v21_dag(),
     })
 }
 
@@ -201,6 +203,7 @@ pub fn unpack_loaded_pack(
     let custom_def = load_custom_double_pinyin(custom_keymap_path);
     let pinyin = PinyinEngine::build(&pack.lexicon, custom_def);
     let recommended_decoding = pack.model.manifest.recommended_decoding.clone();
+    let supports_auto_punct = pack.model.manifest.supports_auto_punct();
     let active_pack = ActivePack {
         meta,
         lexicon: pack.lexicon,
@@ -208,6 +211,7 @@ pub fn unpack_loaded_pack(
         rules: pack.rules,
         policy: pack.policy,
         recommended_decoding,
+        supports_auto_punct,
     };
     Ok((pack.model, active_pack))
 }
@@ -384,6 +388,14 @@ impl RuntimeState {
         };
         self.config_store
             .sync_decoding_derived_fields(eff_beam, rec_beam, eff_gap, eff_margin);
+        let supports_auto_punct = self
+            .active_pack
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|p| p.supports_auto_punct);
+        self.config_store
+            .set_model_supports_auto_punct(supports_auto_punct);
     }
 
     /// 将新校验通过的模型包原子投递给推理线程（自动挂载该 OMP 模型对应的活跃 SAE 补丁），并阻塞等待切换完成。
@@ -541,6 +553,7 @@ pub fn reply_superseded(job: &Job, shared: &RuntimeState) {
                     },
                     model_version: Some(meta.model_version),
                     vocabulary_version: Some(meta.vocabulary_version),
+                    matrix: None,
                 },
             );
         }
