@@ -498,6 +498,16 @@ fn main() -> Result<()> {
     #[cfg(not(windows))]
     let popup: Option<fn(&SessionFsm, [i32; 4])> = None;
     let path = std::env::current_exe()?.with_file_name("model.omp");
+    // 仅在打包时预展开同目录的归档。拒绝复用目标，防止混入旧模型的文件。
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--stage-model")) {
+        let dest = std::env::args_os()
+            .nth(2)
+            .ok_or_else(|| anyhow::anyhow!("请传入新建的模型目录名"))?;
+        std::fs::create_dir(&dest)?;
+        otoha_rt::omp_archive::extract_omp_to_dir(&path, Path::new(&dest))?;
+        LoadedPack::load(Path::new(&dest))?;
+        return Ok(());
+    }
     let engine = Engine::load(&path)?;
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check")) {
         return Ok(());

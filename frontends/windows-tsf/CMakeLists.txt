@@ -11,6 +11,8 @@ add_compile_options(/W4 /utf-8 /permissive- /EHsc)
 add_library(otoha-client STATIC client.cpp)
 add_executable(otoha-preview WIN32 preview.cpp)
 target_link_libraries(otoha-preview PRIVATE otoha-client imm32)
+add_executable(otoha-profile WIN32 profile.cpp)
+target_link_libraries(otoha-profile PRIVATE ole32 uuid)
 
 include(CTest)
 if(BUILD_TESTING)
