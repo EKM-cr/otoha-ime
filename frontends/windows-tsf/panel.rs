@@ -5,6 +5,7 @@ use otoha_ui_renderer::{
     OtohaUiRenderer,
     layout::{CandidateInput, PanelSnapshot, RenderConfig},
     matrix_layout::{MatrixCharColInput, MatrixChunkInput, MatrixHit, MatrixSnapshot, MatrixZone},
+    motion::ExitReason,
     tokens::ThemeMode,
 };
 use std::{
@@ -46,7 +47,16 @@ fn renderer() -> OtohaUiRenderer {
         .map(|file| fonts.join(file)),
     )
 }
-type Pending = Arc<Mutex<Option<(PanelSnapshot, Option<MatrixSnapshot>, [i32; 4], u32)>>>;
+struct Update {
+    snap: PanelSnapshot,
+    grid: Option<MatrixSnapshot>,
+    caret: [i32; 4],
+    frame: u32,
+    exit: ExitReason,
+    reset: bool,
+}
+type Pending = Arc<Mutex<Option<Update>>>;
+const ANIMATION: usize = 1;
 const WAKE: u32 = WM_APP + 0x341;
 
 // 单个引擎仅有一个输入会话。管道校验当前帧后才处理该格的坐标。
@@ -276,7 +286,7 @@ fn fit(snap: &mut PanelSnapshot, width: f32, font: f32) {
 }
 
 // 只有一个待绘制快照。消息不带文本和指针，慢帧不会让推理线程等待。
-pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4])> {
+pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4], bool)> {
     let listener = Listener::from_args();
     let prefs = super::Preferences::read();
     let zoom = if prefs.scale == 0 {
@@ -351,7 +361,8 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4])> {
                 ui.set_wrap_candidates(true);
                 let mut surface = Surface::default();
                 let mut pointer = Pointer::default();
-                let mut position = POINT { x: 0, y: 0 };
+                let mut placement = None;
+                let mut ticking = false;
                 let since = Instant::now();
                 let mut msg: MSG = zeroed();
                 while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -415,71 +426,118 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4])> {
                         } else {
                             ui.set_hover_at(hit, time)
                         };
-                        if changed {
-                            let m = ui.measure(time);
-                            if surface.draw(&mut ui, m.buffer_w, m.buffer_h, time)
-                                && next.lock().unwrap().is_none()
-                            {
-                                surface.show(hwnd, &position, m.buffer_w, m.buffer_h);
+                        if !changed {
+                            continue;
+                        }
+                    } else if msg.message == REFRESH && msg.hwnd.is_null() {
+                        let Some(Update {
+                            mut snap,
+                            grid,
+                            caret: [left, top, right, bottom],
+                            frame,
+                            exit,
+                            reset,
+                        }) = next.lock().unwrap().take()
+                        else {
+                            continue;
+                        };
+                        pointer = Pointer::default();
+                        let time = since.elapsed().as_millis() as u64;
+                        if reset {
+                            // 焦点或隐私边界即使与新按键合并，也不沿用上个输入框的画面。
+                            ui.reset_immediate();
+                            ShowWindow(hwnd, SW_HIDE);
+                            placement = None;
+                            surface = Surface::default();
+                            if ticking {
+                                KillTimer(hwnd, ANIMATION);
+                                ticking = false;
                             }
                         }
-                        continue;
-                    }
-                    if msg.message != REFRESH || !msg.hwnd.is_null() {
+                        if !snap.visible {
+                            if placement.is_none() {
+                                continue;
+                            }
+                            ui.set_next_exit_reason(exit);
+                            ui.update_snapshot(snap, time);
+                        } else {
+                            let caret = RECT {
+                                left,
+                                top,
+                                right,
+                                bottom,
+                            };
+                            let mon = MonitorFromRect(&caret, MONITOR_DEFAULTTONEAREST);
+                            let mut info: MONITORINFO = zeroed();
+                            info.cbSize = size_of::<MONITORINFO>() as u32;
+                            if GetMonitorInfoW(mon, &mut info) == 0 {
+                                continue;
+                            }
+                            let wa = info.rcWork;
+                            let (mut dpi, mut dy) = (96, 96);
+                            GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy);
+                            let scale = (dpi as f32 / 96. * zoom).clamp(0.75, 4.);
+                            let width_cap =
+                                ((wa.right - wa.left) as f32 / scale - 48.).clamp(200., max_width);
+                            fit(&mut snap, width_cap, font);
+                            ui.set_config(RenderConfig {
+                                theme,
+                                reduced_motion: prefs.reduced_motion,
+                                font_size_px: font,
+                                scale_factor: scale,
+                                max_logical_w: width_cap,
+                            });
+                            let time = since.elapsed().as_millis() as u64;
+                            let (prev, more) = (snap.has_prev_page, snap.has_next_page);
+                            ui.set_hover_at(-1, time);
+                            let matrix = grid.is_some();
+                            if let Some(grid) = grid {
+                                ui.update_matrix(grid, time);
+                            } else {
+                                ui.update_snapshot(snap, time);
+                            }
+                            placement = Some((caret, wa, scale));
+                            pointer = Pointer {
+                                matrix,
+                                matrix_pressed: MatrixHit::None,
+                                frame,
+                                scale,
+                                prev,
+                                next: more,
+                                pressed: None,
+                            };
+                        }
+                    } else if msg.hwnd != hwnd
+                        || msg.message != WM_TIMER
+                        || msg.wParam != ANIMATION
+                        || !ticking
+                    {
                         DispatchMessageW(&msg);
                         continue;
                     }
-                    let Some((mut snap, grid, [left, top, right, bottom], frame)) =
-                        next.lock().unwrap().take()
-                    else {
+                    // 只在渲染器需要下一帧时唤醒。动效不推进输入序号，也不清除按下的目标。
+                    let Some((caret, wa, scale)) = placement else {
                         continue;
                     };
-                    pointer = Pointer::default();
-                    if !snap.visible {
-                        ShowWindow(hwnd, SW_HIDE);
-                        ui.reset_immediate();
-                        surface = Surface::default();
+                    if next.lock().unwrap().is_some() {
                         continue;
                     }
-                    let caret = RECT {
-                        left,
-                        top,
-                        right,
-                        bottom,
-                    };
-                    let mon = MonitorFromRect(&caret, MONITOR_DEFAULTTONEAREST);
-                    let mut info: MONITORINFO = zeroed();
-                    info.cbSize = size_of::<MONITORINFO>() as u32;
-                    if GetMonitorInfoW(mon, &mut info) == 0 {
-                        continue;
-                    }
-                    let wa = info.rcWork;
-                    let (mut dpi, mut dy) = (96, 96);
-                    GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy);
-                    let scale = (dpi as f32 / 96. * zoom).clamp(0.75, 4.);
-                    let width_cap =
-                        ((wa.right - wa.left) as f32 / scale - 48.).clamp(200., max_width);
-                    fit(&mut snap, width_cap, font);
-                    ui.set_config(RenderConfig {
-                        theme,
-                        reduced_motion: true,
-                        font_size_px: font,
-                        scale_factor: scale,
-                        max_logical_w: width_cap,
-                    });
+                    let RECT {
+                        left, top, bottom, ..
+                    } = caret;
                     let time = since.elapsed().as_millis() as u64;
-                    let (prev, more) = (snap.has_prev_page, snap.has_next_page);
-                    ui.set_hover_at(-1, time);
-                    let matrix = grid.is_some();
-                    if let Some(grid) = grid {
-                        ui.update_matrix(grid, time);
-                    } else {
-                        ui.update_snapshot(snap, time);
-                    }
                     let m = ui.measure(time);
                     let (width, height) = (m.buffer_w, m.buffer_h);
                     if m.visible == 0 || !surface.draw(&mut ui, width, height, time) {
                         ShowWindow(hwnd, SW_HIDE);
+                        if ticking {
+                            KillTimer(hwnd, ANIMATION);
+                            ticking = false;
+                        }
+                        ui.reset_immediate();
+                        pointer = Pointer::default();
+                        placement = None;
+                        surface = Surface::default();
                         continue;
                     }
                     // 绘制期间有更新则舍弃旧帧，避免提交后又闪现旧候选。
@@ -504,20 +562,16 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4])> {
                             above.max(wa.top - ay)
                         }
                     };
-                    position = POINT { x, y };
-                    if surface.show(hwnd, &position, width, height) {
-                        pointer = Pointer {
-                            matrix,
-                            matrix_pressed: MatrixHit::None,
-                            frame,
-                            scale,
-                            prev,
-                            next: more,
-                            pressed: None,
-                        };
-                        if IsWindowVisible(hwnd) == 0 {
-                            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                        }
+                    if surface.show(hwnd, &POINT { x, y }, width, height)
+                        && IsWindowVisible(hwnd) == 0
+                    {
+                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    }
+                    if m.needs_next_frame != 0 && !ticking {
+                        ticking = SetTimer(hwnd, ANIMATION, 16, None) != 0;
+                    } else if m.needs_next_frame == 0 && ticking {
+                        KillTimer(hwnd, ANIMATION);
+                        ticking = false;
                     }
                 }
                 DestroyWindow(hwnd);
@@ -525,15 +579,28 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4])> {
         })?;
     let tid = rx.recv()?;
     let mut frame = 0u32;
-    Ok(move |session: &SessionFsm, caret| {
+    Ok(move |session: &SessionFsm, caret, reset: bool| {
         frame = frame.wrapping_add(1);
         let snap = snapshot(session);
         let grid = matrix_snapshot(session, &snap);
-        let wake = pending
-            .lock()
-            .unwrap()
-            .replace((snap, grid, caret, frame))
-            .is_none();
+        let exit = if session.last_commit().commit_text.is_empty() {
+            ExitReason::Cancel
+        } else {
+            ExitReason::Commit
+        };
+        let wake = {
+            let mut slot = pending.lock().unwrap();
+            let reset = reset || slot.as_ref().is_some_and(|old| old.reset);
+            slot.replace(Update {
+                snap,
+                grid,
+                caret,
+                frame,
+                exit,
+                reset,
+            })
+            .is_none()
+        };
         if wake {
             // 线程消息只唤醒本进程的绘制线程。
             unsafe {
@@ -642,6 +709,33 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn motion_stops_and_new_input_interrupts_exit() {
+        let mut ui = renderer();
+        let snap = PanelSnapshot {
+            visible: true,
+            preedit: "ni".into(),
+            ..Default::default()
+        };
+        for reduced_motion in [false, true] {
+            ui.set_config(RenderConfig {
+                reduced_motion,
+                ..Default::default()
+            });
+            let t = if reduced_motion { 3000 } else { 0 };
+            ui.update_snapshot(snap.clone(), t);
+            assert_eq!(ui.measure(t).needs_next_frame, u8::from(!reduced_motion));
+            assert_eq!(ui.measure(t + 900).needs_next_frame, 0);
+            ui.set_next_exit_reason(ExitReason::Commit);
+            ui.update_snapshot(PanelSnapshot::default(), t + 901);
+            assert_eq!(ui.measure(t + 917).visible, u8::from(!reduced_motion));
+            ui.update_snapshot(snap.clone(), t + 920);
+            assert_eq!(ui.measure(t + 1500).visible, 1);
+            ui.update_snapshot(PanelSnapshot::default(), t + 1501);
+            assert_eq!(ui.measure(t + 2100).visible, 0);
+            assert_eq!(ui.measure(t + 2100).needs_next_frame, 0);
+        }
+    }
     #[test]
     fn long_candidates_fit_and_stay_clickable() {
         let mut ui = renderer();

@@ -7,6 +7,7 @@ use std::{io::Read, path::PathBuf};
 pub struct Preferences {
     pub scheme: String,
     pub theme: String,
+    pub reduced_motion: bool,
     pub scale: u16,
     pub font_size: u8,
     pub width: u16,

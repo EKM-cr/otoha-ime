@@ -345,7 +345,7 @@ fn serve(
     mut engine: Engine,
     mut input: impl Read,
     mut output: impl Write,
-    mut publish: Option<impl FnMut(&SessionFsm, [i32; 4])>,
+    mut publish: Option<impl FnMut(&SessionFsm, [i32; 4], bool)>,
 ) -> Result<()> {
     let mut session = SessionFsm::new();
     session.ascii_punct = engine.prefs.ascii_punct;
@@ -480,7 +480,7 @@ fn serve(
             engine.pack.model.clear_all_context_caches();
         }
         if let Some(draw) = publish.as_mut() {
-            draw(&session, caret);
+            draw(&session, caret, k == 0);
         }
         output.write_all(&frame(&session, consumed, external)?)?;
         output.flush()?;
@@ -496,7 +496,7 @@ fn main() -> Result<()> {
         None
     };
     #[cfg(not(windows))]
-    let popup: Option<fn(&SessionFsm, [i32; 4])> = None;
+    let popup: Option<fn(&SessionFsm, [i32; 4], bool)> = None;
     let path = std::env::current_exe()?.with_file_name("model.omp");
     // 仅在打包时预展开同目录的归档。拒绝复用目标，防止混入旧模型的文件。
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--stage-model")) {
