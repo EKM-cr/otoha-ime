@@ -266,6 +266,7 @@ pub struct OtohaUiRenderer {
     last_now_ms: u64,
     next_exit_reason: ExitReason,
     layout_dirty: bool,
+    wrap_candidates: bool,
     hovered_hit: i32,
     matrix_hovered_hit: MatrixHit,
     pending_ghost_punct: Option<String>,
@@ -312,6 +313,7 @@ impl OtohaUiRenderer {
             last_now_ms: 0,
             next_exit_reason: ExitReason::Cancel,
             layout_dirty: false,
+            wrap_candidates: false,
             hovered_hit: -1,
             matrix_hovered_hit: MatrixHit::None,
             pending_ghost_punct: None,
@@ -320,6 +322,14 @@ impl OtohaUiRenderer {
 
     pub fn resolved_fonts(&self) -> &ResolvedFonts {
         &self.fonts
+    }
+
+    /// 允许横排候选按可用宽度换行，预编辑和候选共用同一宽度上限。
+    pub fn set_wrap_candidates(&mut self, wrap: bool) {
+        if self.wrap_candidates != wrap {
+            self.wrap_candidates = wrap;
+            self.layout_dirty = true;
+        }
     }
 
     /// TODO(auto-punct-v1): 预留单行候选框句末幽灵标点覆盖（作用于候选 #0）。
@@ -573,7 +583,11 @@ impl OtohaUiRenderer {
         {
             first.ghost_punct = Some(gp.clone());
         }
-        self.layout = build_layout(&mut self.font_system, &self.fonts, &self.snapshot, &self.config);
+        self.layout = if self.wrap_candidates {
+            layout::build_layout_inner(&mut self.font_system, &self.fonts, &self.snapshot, &self.config, true)
+        } else {
+            build_layout(&mut self.font_system, &self.fonts, &self.snapshot, &self.config)
+        };
         let top1 = self.snapshot.candidates.first().map(|c| c.text.as_str());
         let target_caret_x = self.layout.preedit_row.as_ref().and_then(|p| p.caret_x);
         let target_preedit_scroll_x = self
