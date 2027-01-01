@@ -67,6 +67,7 @@ Source: "{#Bin}\Microsoft.Web.WebView2.Core.dll"; DestDir: "{app}"; Flags: ignor
 Source: "{#Bin}\Microsoft.Web.WebView2.WinForms.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "{#Bin}\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "{#Bin}\LICENSE-WebView2.txt"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
+Source: "{#Bin}\NOTICE-WebView2.txt"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "{#Bin}\LICENSE-Geist.txt"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "{#Bin}\LICENSE-GeistMono.txt"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "{#Model}\manifest.json"; DestDir: "{app}\model.omp"; Flags: ignoreversion

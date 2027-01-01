@@ -15,6 +15,7 @@ if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne 'EF128016DD1
 Expand-Archive -LiteralPath $archive -DestinationPath $sdk -Force
 Copy-Item -LiteralPath "$sdk\build\native\x64\WebView2Loader.dll","$sdk\lib\net462\Microsoft.Web.WebView2.Core.dll","$sdk\lib\net462\Microsoft.Web.WebView2.WinForms.dll" -Destination $bin -Force
 Copy-Item -LiteralPath "$sdk\LICENSE.txt" -Destination "$bin\LICENSE-WebView2.txt" -Force
+Copy-Item -LiteralPath "$sdk\NOTICE.txt" -Destination "$bin\NOTICE-WebView2.txt" -Force
 Push-Location "$PSScriptRoot\..\..\apps\studio"
 try {
     pnpm.cmd install --frozen-lockfile --ignore-scripts
