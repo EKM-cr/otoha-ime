@@ -55,7 +55,7 @@ void pump() {
   Sleep(5);
 }
 
-bool test(ITfThreadMgr* mgr, HWND field) {
+bool test(ITfThreadMgr* mgr, HWND field, bool checkPrefix) {
   ComPtr<ITfInputProcessorProfileMgr> profiles;
   ComPtr<ITfKeystrokeMgr> keys;
   if (FAILED(CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr,
@@ -139,6 +139,21 @@ bool test(ITfThreadMgr* mgr, HWND field) {
     std::fputs("Unexpected surrounding-text dependency.\n", stderr);
     return false;
   }
+  if (checkPrefix) {
+    // 可选模型专项验证。只改临时配置，固定测试文本不接触用户窗口。
+    std::ofstream config(profile.root / L"OtohaTSF" / L"settings.json");
+    config << R"({"sentence_prefix":true,"remember_apps":false})";
+    config.close();
+    if (!config.good() || !composeAfter(L"你帮我", help) ||
+        !composeAfter(L"项羽兵败", history) || help == history)
+      return false;
+    SetWindowTextW(field, L"可以可以，我试试修改");
+    SendMessageW(field, EM_SETSEL, 10, 10);
+    for (auto k : std::wstring_view(L"XIA "))
+      if (!press(k, true)) return false;
+    GetWindowTextW(field, value, 16);
+    if (std::wstring_view(value) != L"可以可以，我试试修改下") return false;
+  }
   SetWindowTextW(field, L"");
   SendMessageW(field, EM_SETPASSWORDCHAR, L'*', 0);
   if (!SendMessageW(field, EM_GETPASSWORDCHAR, 0, 0) || !press('N', false) ||
@@ -150,7 +165,7 @@ bool test(ITfThreadMgr* mgr, HWND field) {
   return press('N', false) && press(VK_SHIFT, false) && GetWindowTextLengthW(field) == 0;
 }
 
-bool run() {
+bool run(bool checkPrefix) {
   ComPtr<ITfThreadMgr> mgr;
   TfClientId id{};
   if (FAILED(CoCreateInstance(CLSID_TF_ThreadMgr, nullptr, CLSCTX_INPROC_SERVER,
@@ -165,19 +180,19 @@ bool run() {
       host ? CreateWindowExW(0, MSFTEDIT_CLASS, L"", WS_VISIBLE | WS_CHILD, 0,
                              0, 420, 90, host, nullptr, app, nullptr)
            : nullptr;
-  bool ok = field && test(mgr.Get(), field);
+  bool ok = field && test(mgr.Get(), field, checkPrefix);
   if (host) DestroyWindow(host);
   mgr->Deactivate();
   return ok;
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   if (!profile.prepare()) return 1;
   if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
   HMODULE rich =
       LoadLibraryExW(L"msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-  bool ok = rich && run();
+  bool ok = rich && run(argc == 2 && std::string_view(argv[1]) == "--prefix");
   CoUninitialize();
   if (rich) FreeLibrary(rich);
   if (!ok) std::fputs("Installed TSF RichEdit test failed.\n", stderr);

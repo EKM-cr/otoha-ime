@@ -111,7 +111,29 @@ bool sensitive(ITfContext* ctx, TfEditCookie cookie, ITfRange* range,
   return reject;
 }
 
-// 只检查选区属性和插入点坐标，不读取宿主正文。
+struct Prefix {
+  wchar_t data[maxPrefix]{};
+  ULONG length = 0;
+  ~Prefix() { SecureZeroMemory(data, sizeof(data)); }
+  std::wstring_view sentence() const { return sentencePrefix({data, length}); }
+};
+
+// 只读已通过敏感检查的空选区左侧。宿主不支持时沿用无前文推理。
+void readPrefix(ITfContext* ctx, TfEditCookie cookie, ITfRange* caret,
+                HWND hwnd, BYTE limit, Prefix& result) {
+  BOOL empty = FALSE;
+  ComPtr<ITfRange> left;
+  LONG moved = 0;
+  if (!limit || limit > maxPrefix || caret->IsEmpty(cookie, &empty) != S_OK ||
+      !empty || caret->Clone(&left) != S_OK || !left ||
+      FAILED(left->ShiftStart(cookie, -static_cast<LONG>(limit), &moved, nullptr)) ||
+      moved >= 0 || moved < -static_cast<LONG>(limit) ||
+      sensitive(ctx, cookie, left.Get(), hwnd)) return;
+  ULONG n = 0;
+  if (SUCCEEDED(left->GetText(cookie, 0, result.data, limit, &n)) && n <= limit)
+    result.length = n;
+}
+
 // 推理在两次编辑锁之间完成。
 class Edit final : public ITfEditSession, public Counted {
  public:
@@ -131,6 +153,8 @@ class Edit final : public ITfEditSession, public Counted {
     return once_.run([&] { return apply(cookie); });
   }
   void finish() { once_.finish(); }
+  BYTE limit = 0;
+  Prefix prefix;
   bool located = false;
   RECT rect{};
 
@@ -166,6 +190,7 @@ class Edit final : public ITfEditSession, public Counted {
       }
       return S_OK;
     }
+    if (limit) readPrefix(ctx_.Get(), cookie, range.Get(), hwnd, limit, prefix);
     BOOL clipped = FALSE;
     if (view) {
       located =
@@ -178,16 +203,19 @@ class Edit final : public ITfEditSession, public Counted {
   std::wstring text_;
 };
 
-bool edit(ITfContext* ctx, TfClientId id, const std::wstring& text, RECT& rect) {
+bool edit(ITfContext* ctx, TfClientId id, const std::wstring& text, RECT& rect,
+          BYTE limit = 0, Prefix* prefix = nullptr) {
   ComPtr<Edit> task;
   task.Attach(new (std::nothrow) Edit(ctx, text));
   if (!task) return false;
+  task->limit = limit;
   HRESULT result = E_FAIL;
   DWORD flags = TF_ES_SYNC | (text.empty() ? TF_ES_READ : TF_ES_READWRITE);
   HRESULT hr = ctx->RequestEditSession(id, task.Get(), flags, &result);
   task->finish();
   if (FAILED(hr) || result != S_OK) return false;
   if (task->located) rect = task->rect;
+  if (prefix) *prefix = task->prefix;
   return true;
 }
 
@@ -451,8 +479,12 @@ class Service final : public ITfTextInputProcessorEx,
       POINT pt{};
       GetCursorPos(&pt);
       RECT rect = mouse ? anchor_ : RECT{pt.x, pt.y, pt.x, pt.y};
+      BYTE limit = 0;
+      Prefix prefix;
       if (disabled(ctx) || !engine_.start(module, true, wake_) ||
-          !engine_.ready(2000) || !edit(ctx, id_, {}, rect)) {
+          !engine_.ready(2000) ||
+          (!mouse && code >= 'a' && code <= 'z' && !engine_.prefixLimit(limit)) ||
+          !edit(ctx, id_, {}, rect, limit, &prefix)) {
         reset();
         return false;
       }
@@ -461,7 +493,7 @@ class Service final : public ITfTextInputProcessorEx,
                     ctx != composingContext_.Get()))
         return false;
       Result out;
-      if (!engine_.send(code, out, &rect)) {
+      if (!engine_.send(code, out, &rect, prefix.sentence())) {
         reset();
         return false;
       }

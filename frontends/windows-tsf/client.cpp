@@ -219,7 +219,7 @@ bool Engine::start(HMODULE module, bool panel, HWND wake) {
   command += L" --preferences";
   BYTE identity[256]{};
   if (panel) {
-    command += L" --personal";
+    command += L" --personal --sentence-v1";
     // 只在私有管道中发送程序文件名，不传路径、标题或命令行。
     auto host = modulePath(nullptr);
     auto name = host.substr(host.find_last_of(L"\\/") + 1);
@@ -320,17 +320,37 @@ bool Engine::ready(DWORD timeout) {
   return true;
 }
 
-bool Engine::send(BYTE code, Result& reply, const RECT* caret) {
+// 只在首键前询问当前模型和最新偏好。旧引擎未协商此扩展时不读正文。
+bool Engine::prefixLimit(BYTE& limit) {
+  limit = 0;
+  if (!panel_ || composing_ || !(preferences_ & 0x10)) return true;
+  notify(0xb3);
+  if (!initialized_ || !read(&limit, 1, 1200) || limit > maxPrefix) return fail();
+  return true;
+}
+
+bool Engine::send(BYTE code, Result& reply, const RECT* caret,
+                  std::wstring_view prefix) {
   reply = {};
   DWORD sent = 0;
   WORD n = 0;
   if (!ready(2000)) return fail();
   // OTS3 固定在按键帧之前传入屏幕坐标，绘制全部由外部进程完成。
-  BYTE request[sizeof(RECT) + 1]{};
+  BYTE request[sizeof(RECT) + 3 + maxPrefix * sizeof(wchar_t)]{};
   const DWORD offset = panel_ ? sizeof(RECT) : 0;
   if (panel_ && caret) memcpy(request, caret, sizeof(RECT));
   request[offset] = code;
-  const DWORD size = offset + 1;
+  DWORD size = offset + 1;
+  if (!prefix.empty()) {
+    if (!(preferences_ & 0x10) || prefix.size() > maxPrefix || composing_)
+      return fail();
+    request[offset] = 0xfe;
+    request[size++] = code;
+    request[size++] = static_cast<BYTE>(prefix.size());
+    auto length = static_cast<DWORD>(prefix.size() * sizeof(wchar_t));
+    memcpy(request + size, prefix.data(), length);
+    size += length;
+  }
   bool written =
       WriteFile(input_, request, size, &sent, nullptr) && sent == size;
   SecureZeroMemory(request, sizeof(request));
@@ -358,7 +378,7 @@ bool Engine::send(BYTE code, Result& reply, const RECT* caret) {
   composing_ = panel_ ? (data.bytes[0] & 2) != 0 : !reply.preedit.empty();
   matrix_ = (data.bytes[0] & 4) != 0;
   if (panel_ && (data.bytes[0] & 0x80))
-    preferences_ = (preferences_ & 8) | ((data.bytes[0] >> 2) & 6);
+    preferences_ = (preferences_ & 0x18) | ((data.bytes[0] >> 2) & 6);
   ++frame_;
   ++revision_;
   return true;

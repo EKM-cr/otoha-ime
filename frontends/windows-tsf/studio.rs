@@ -85,7 +85,8 @@ fn handle(dir: &Path, req: Request) -> Result<Value> {
     prefs.tools_enabled = prefs.tools();
     prefs.no_tools = false;
     let mut config = prefs.runtime();
-    let (models, active_model_id, supports_dag) = super::models::catalog(dir, &mut config)?;
+    let (models, active_model_id, supports_dag, prefix_limit) =
+        super::models::catalog(dir, &mut config)?;
     for (i, p) in prefs.phrases.iter_mut().enumerate() {
         if p.id.is_empty() {
             p.id = format!("legacy-{i}");
@@ -93,7 +94,7 @@ fn handle(dir: &Path, req: Request) -> Result<Value> {
     }
     let keymap = load_custom_double_pinyin(&custom);
     Ok(
-        json!({"models":models,"active_model_id":active_model_id,"supports_dag":supports_dag,"prefs":prefs,"config":config,"keymap":keymap,"schemes":list_builtin_scheme_metas(&keymap)}),
+        json!({"prefix_limit":prefix_limit,"models":models,"active_model_id":active_model_id,"supports_dag":supports_dag,"prefs":prefs,"config":config,"keymap":keymap,"schemes":list_builtin_scheme_metas(&keymap)}),
     )
 }
 pub fn serve() -> Result<()> {

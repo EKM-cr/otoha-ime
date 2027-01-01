@@ -12,6 +12,15 @@
   } while (0)
 
 int main() {
+  using otoha::sentencePrefix;
+  if (sentencePrefix(L"我去这真神了\r\n可以可以，我试试修改") != L"可以可以，我试试修改" ||
+      sentencePrefix(L"上一句！” 价格3.14，选") != L"价格3.14，选" ||
+      sentencePrefix(L"甲。乙？") != L"" ||
+      sentencePrefix(L"123.456") != L"123.456" ||
+      sentencePrefix(std::wstring(80, L'字')).size() != 64 ||
+      sentencePrefix(std::wstring(L"😀") + std::wstring(63, L'字')).size() != 63)
+    return 1;
+
   using namespace otoha;
   InputMode mode;
   CHECK(!mode.english() && !mode.release(VK_SHIFT, true));

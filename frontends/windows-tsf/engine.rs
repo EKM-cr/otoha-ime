@@ -34,6 +34,8 @@ struct Engine {
     client: worker::Client,
     syllables: Vec<String>,
     semicolon: bool,
+    prefix_limit: u8,
+    prefix: Zeroizing<String>,
     cfg: RuntimeConfig,
     windows: window::PredictionWindows,
 }
@@ -51,6 +53,8 @@ impl Engine {
             client,
             syllables: snapshot.syllables,
             semicolon: snapshot.semicolon,
+            prefix_limit: snapshot.prefix_limit,
+            prefix: Zeroizing::default(),
             memory: Default::default(),
             windows: Default::default(),
         })
@@ -88,7 +92,7 @@ impl Engine {
             cycle_index,
             allow_hint,
             client_config_version: 0,
-            context_before_cursor: None,
+            context_before_cursor: (!self.prefix.is_empty()).then(|| self.prefix.to_string()),
             want_matrix: fsm.want_matrix(),
             pinned_spans: fsm.pinned_spans().iter().map(matrix::pin).collect(),
             app: None,
@@ -342,9 +346,10 @@ fn serve(
     } else {
         b"OTS1"
     })?;
-    // 位 0 保留为零，已加载的旧版 DLL 重启引擎时也不会请求光标前文。
+    // 使用独立的能力位与命令行协商，旧 DLL 的固定窗口协议始终禁用。
+    let sentence = personal && preferences && std::env::args_os().any(|a| a == "--sentence-v1");
     if preferences {
-        let mut flags = 0u8;
+        let mut flags = u8::from(sentence) << 4;
         if personal {
             flags |= u8::from(engine.prefs.learn_words) << 1;
             flags |= u8::from(engine.prefs.remember_apps) << 2;
@@ -359,12 +364,40 @@ fn serve(
         let mut buf = [0u8; 17];
         let start = if external { 0 } else { 16 };
         while input.read_exact(&mut buf[start..]).is_ok() {
-            if tx.send(buf).is_err() {
+            let mut prefix = Zeroizing::new(String::new());
+            if buf[16] == 0xfe {
+                let mut header = [0; 2];
+                if !sentence
+                    || input.read_exact(&mut header).is_err()
+                    || !header[0].is_ascii_lowercase()
+                    || !(1..=64).contains(&header[1])
+                {
+                    break;
+                }
+                buf[16] = header[0];
+                let mut bytes = Zeroizing::new([0u8; 128]);
+                let data = &mut bytes[..header[1] as usize * 2];
+                if input.read_exact(data).is_err() {
+                    break;
+                }
+                let units = Zeroizing::new(
+                    data.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|b| u16::from_le_bytes(*b))
+                        .collect::<Vec<_>>(),
+                );
+                if let Ok(text) = String::from_utf16(&units) {
+                    prefix = Zeroizing::new(text);
+                }
+            }
+            if tx.send((buf, prefix)).is_err() {
                 break;
             }
         }
     });
     let mut caret = [0; 4];
+    let mut prepared: Option<u8> = None;
     loop {
         let packet = if engine.memory.watching() {
             match rx.recv_timeout(std::time::Duration::from_millis(100)) {
@@ -396,12 +429,14 @@ fn serve(
                 draw(&session, caret, true, &engine.prefs, false);
             }
         }
-        let Some(packet) = packet else { continue };
+        let Some((packet, prefix)) = packet else {
+            continue;
+        };
         for (v, b) in caret.iter_mut().zip(packet[..16].as_chunks::<4>().0) {
             *v = i32::from_le_bytes(*b);
         }
         let k = packet[16];
-        ensure!(k != 0xfe, "不接受扩展文本帧");
+
         // 单向回执和模式通知不产生候选帧，不能推进鼠标帧号。
         if personal && (0xb0..=0xb2).contains(&k) {
             if k == 0xb0 {
@@ -413,15 +448,42 @@ fn serve(
         }
         if !session.is_composing()
             && k != 0
+            && prepared.is_none()
             && let Some(snapshot) = engine.client.begin(personal)?
         {
             engine.prefs = snapshot.prefs;
             engine.syllables = snapshot.syllables;
             engine.semicolon = snapshot.semicolon;
+            engine.prefix_limit = snapshot.prefix_limit;
             engine.configure(personal, app);
             cfg = fsm_config(&engine, external);
             session.ascii_punct = engine.prefs.ascii_punct;
             session.set_matrix_config(matrix::config(&engine.cfg, external));
+        }
+        if k == 0xb3 {
+            ensure!(
+                sentence && !session.is_composing() && prepared.is_none(),
+                "无效前文协商"
+            );
+            let limit = if engine.prefs.sentence_prefix {
+                engine.prefix_limit
+            } else {
+                0
+            };
+            output.write_all(&[limit])?;
+            output.flush()?;
+            prepared = Some(limit);
+            continue;
+        }
+        let limit = prepared.take().unwrap_or(0);
+        if !prefix.is_empty() {
+            ensure!(
+                sentence
+                    && !session.is_composing()
+                    && prefix.encode_utf16().count() <= limit as usize,
+                "未授权前文"
+            );
+            engine.prefix = prefix;
         }
         if engine.cfg.learning_enabled && !session.is_composing() && k.is_ascii_lowercase() {
             engine.memory.refresh();
@@ -475,6 +537,7 @@ fn serve(
         let consumed = action.consumed;
         if !session.is_composing() {
             engine.windows.clear();
+            engine.prefix = Zeroizing::default();
             engine.client.end()?;
         }
         if let Some(draw) = publish.as_mut() {

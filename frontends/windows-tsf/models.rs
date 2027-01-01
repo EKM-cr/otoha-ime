@@ -126,7 +126,13 @@ pub fn activate(dir: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn prefix_limit(m: &OmpManifest) -> u8 {
+    m.context
+        .as_ref()
+        .map_or(0, |c| c.max_ctx_len.min(64) as u8)
+}
 pub fn apply(cfg: &mut RuntimeConfig, m: &OmpManifest) {
+    cfg.context_disambiguation_enabled &= prefix_limit(m) > 0;
     if !m.is_v21_dag() {
         cfg.typo_1edit_enabled = false;
         cfg.fuzzy_pinyin_mask = 0;
@@ -154,7 +160,7 @@ pub fn apply(cfg: &mut RuntimeConfig, m: &OmpManifest) {
     };
 }
 
-pub fn catalog(dir: &Path, cfg: &mut RuntimeConfig) -> Result<(Vec<ModelInfo>, String, bool)> {
+pub fn catalog(dir: &Path, cfg: &mut RuntimeConfig) -> Result<(Vec<ModelInfo>, String, bool, u8)> {
     let base = bundled()?;
     let mut entries = vec![(base.clone(), manifest(&base)?)];
     let mut active = 0;
@@ -183,6 +189,7 @@ pub fn catalog(dir: &Path, cfg: &mut RuntimeConfig) -> Result<(Vec<ModelInfo>, S
     apply(cfg, m);
     let id = m.metadata.model_id.clone();
     let dag = m.is_v21_dag();
+    let limit = prefix_limit(m);
     let models = entries
         .into_iter()
         .enumerate()
@@ -224,5 +231,5 @@ pub fn catalog(dir: &Path, cfg: &mut RuntimeConfig) -> Result<(Vec<ModelInfo>, S
             }
         })
         .collect();
-    Ok((models, id, dag))
+    Ok((models, id, dag, limit))
 }

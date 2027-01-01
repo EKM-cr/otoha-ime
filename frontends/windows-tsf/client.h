@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <string>
+#include "sentence.h"
 
 namespace otoha {
 constexpr UINT panelWake = WM_APP + 0x341;
@@ -70,7 +71,9 @@ class Engine {
   // 跨引擎重启仍单调递增，供宿主识别 COM 回调期间失效的点击。
   ULONGLONG revision() const { return revision_; }
   bool ready(DWORD timeout);
-  bool send(BYTE code, Result& reply, const RECT* caret = nullptr);
+  bool prefixLimit(BYTE& limit);
+  bool send(BYTE code, Result& reply, const RECT* caret = nullptr,
+            std::wstring_view prefix = {});
   void reset() noexcept;
   void close();
   bool composing() const { return composing_; }

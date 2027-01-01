@@ -21,6 +21,7 @@ pub struct Preferences {
     pub typo: bool,
     pub fuzzy: u16,
     pub learn_words: bool,
+    pub sentence_prefix: bool,
     pub remember_apps: bool,
     pub no_windows: bool,
     pub no_tools: bool,
@@ -94,7 +95,7 @@ impl Preferences {
             learning_enabled: false,
             stats_enabled: false,
             auto_app_mode_enabled: false,
-            context_disambiguation_enabled: false,
+            context_disambiguation_enabled: self.sentence_prefix,
             tools_enabled: self.tools(),
             input_scheme: if self.scheme.is_empty() {
                 "full_pinyin".into()

@@ -129,7 +129,7 @@ sealed class Settings : Form
             "document.querySelectorAll('main [role=switch]').length === 9 && click('[aria-label=科学计算与进制]')",
             "off('科学计算与进制') && tab('输入方案')",
             "document.querySelector('main').innerText.includes('小鹤') && tab('手感与隐私')",
-            "document.querySelector('main').innerText.includes('修订矩阵') && click('[aria-label=减弱候选框动态效果]')",
+            "document.querySelector('main').innerText.includes('修订矩阵') && off('当前句前文消歧') && click('[aria-label=减弱候选框动态效果]')",
             "document.querySelector('[aria-label=减弱候选框动态效果]').getAttribute('aria-checked') === 'true' && tab('推理引擎')",
             "document.querySelector('main').innerText.includes('导入 .omp') && !document.querySelector('main').innerText.includes('在线模型')"
         };

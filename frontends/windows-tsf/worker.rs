@@ -20,6 +20,7 @@ use std::{
 pub struct Snapshot {
     pub prefs: Preferences,
     pub semicolon: bool,
+    pub prefix_limit: u8,
     pub syllables: Vec<String>,
 }
 #[derive(Serialize, Deserialize)]
@@ -125,16 +126,18 @@ impl Pool {
             .map(|file| otoha_rt::pinyin::load_custom_double_pinyin(&file))
             .unwrap_or_else(|| builtin_double_pinyin_defs().remove(0));
         let mut cfg = prefs.runtime();
-        let (syllables, pinyin) = {
+        let (syllables, pinyin, prefix_limit) = {
             let c = core.lock().map_err(|_| anyhow::anyhow!("模型不可用"))?;
             models::apply(&mut cfg, &c.pack.model.manifest);
             (
                 c.pack.lexicon.all_syllables().to_vec(),
                 PinyinEngine::build(&c.pack.lexicon, custom),
+                models::prefix_limit(&c.pack.model.manifest),
             )
         };
         let snapshot = Snapshot {
             prefs,
+            prefix_limit,
             semicolon: pinyin.scheme_uses_semicolon(&cfg.input_scheme),
             syllables,
         };
@@ -155,6 +158,7 @@ pub struct Session {
     current: Option<Arc<Generation>>,
     last: std::sync::Weak<Generation>,
     learn: bool,
+    personal: bool,
 }
 impl Session {
     pub fn new(pool: Arc<Pool>, id: u64) -> Self {
@@ -164,6 +168,7 @@ impl Session {
             current: None,
             last: Default::default(),
             learn: false,
+            personal: false,
         }
     }
     fn end(&mut self) {
@@ -190,10 +195,12 @@ impl Session {
                 let state = self.pool.current(None)?;
                 let changed = !self.last.ptr_eq(&Arc::downgrade(&state));
                 self.last = Arc::downgrade(&state);
+                self.personal = personal;
                 self.learn = personal && state.snapshot.prefs.learn_words;
                 let reply = changed.then(|| {
                     Box::new(Snapshot {
                         prefs: state.snapshot.prefs.clone(),
+                        prefix_limit: state.snapshot.prefix_limit,
                         semicolon: state.snapshot.semicolon,
                         syllables: state.snapshot.syllables.clone(),
                     })
@@ -205,12 +212,20 @@ impl Session {
                 ensure!(
                     req.raw.len() <= 256
                         && req.full_raw.len() <= 256
-                        && req.context_before_cursor.is_none()
                         && req.trace_context.is_none()
                         && req.app.is_none(),
                     "无效组句"
                 );
                 let state = self.current.as_ref().context("尚未开始组句")?;
+                ensure!(
+                    req.context_before_cursor
+                        .as_ref()
+                        .is_none_or(|s| self.personal
+                            && state.cfg.context_disambiguation_active()
+                            && s.encode_utf16().count() <= state.snapshot.prefix_limit as usize
+                            && !s.contains(['\0', '\r', '\n', '\u{2028}', '\u{2029}'])),
+                    "未授权或超长的当前句前文"
+                );
                 let mut c = state
                     .core
                     .lock()
@@ -259,6 +274,7 @@ impl Session {
                     Instant::now(),
                     &|| false,
                 );
+                zeroize::Zeroize::zeroize(&mut req.context_before_cursor);
                 Ok(Reply::Composed(Box::new(Output {
                     candidates: out.candidates,
                     display_preedit: out.display_preedit,
@@ -299,7 +315,14 @@ impl Client {
         match self {
             Self::Local(session) => session.handle(req),
             #[cfg(windows)]
-            Self::Remote(file) => super::pipe::call(file, &req),
+            Self::Remote(file) => {
+                let mut req = req;
+                let result = super::pipe::call(file, &req);
+                if let Request::Compose(c) = &mut req {
+                    zeroize::Zeroize::zeroize(&mut c.context_before_cursor);
+                }
+                result
+            }
         }
     }
     pub fn invalidate_learning(&self) {

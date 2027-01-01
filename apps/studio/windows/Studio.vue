@@ -21,7 +21,7 @@ import type { DoublePinyinDef, LearnedEntry, ModelInfo, RuntimeConfig, RuntimeCo
 
 interface Preferences {
   advanced: Partial<RuntimeConfig>;
-  typo: boolean; fuzzy: number;
+  typo: boolean; fuzzy: number; sentence_prefix: boolean;
   scheme: string; theme: string; auto_theme: boolean; font_size: number; reduced_motion: boolean;
   scale: number; width: number; brace: number; learn_words: boolean; remember_apps: boolean;
   no_windows: boolean; ascii_punct: boolean; phrases: UserPhrase[];
@@ -31,6 +31,7 @@ interface State {
   models: ModelInfo[];
   active_model_id: string;
   supports_dag: boolean;
+  prefix_limit: number;
   prefs: Preferences;
   config: RuntimeConfig;
   keymap: DoublePinyinDef;
@@ -195,7 +196,14 @@ function importPhrases(text: string, merge: boolean) {
               </SettingsCard>
             </SettingsGroup>
             <SettingsGroup title="隐私模式与习惯学习">
-              <SettingsCard title="本地用户输入习惯学习" description="只记住主动选择的 2 至 6 字短词、拼音和次数。使用当前 Windows 账户加密，不读取光标前文。">
+              <SettingsCard title="当前句前文消歧"
+                :description="state.prefix_limit ? '仅在普通输入框开始组句时读取光标前最多 ' + state.prefix_limit + ' 个字符，遇换行或句末标点截断。仅本地推理，不保存前文。' : '当前模型不支持前文消歧，切换到支持的模型后可用。'">
+                <template #action>
+                  <ToggleSwitch label="当前句前文消歧" :model-value="!!state.prefix_limit && prefs.sentence_prefix"
+                    :disabled="saving || !state.prefix_limit" @update:model-value="v => save({ sentence_prefix: v })" />
+                </template>
+              </SettingsCard>
+              <SettingsCard title="本地用户输入习惯学习" description="只记住主动选择的 2 至 6 字短词、拼音和次数。使用当前 Windows 账户加密，不保存光标前文。">
                 <template #action><ToggleSwitch label="本地用户输入习惯学习" :model-value="prefs.learn_words" :disabled="saving" @update:model-value="v => save({ learn_words: v })" /></template>
               </SettingsCard>
               <SettingsCard title="按应用自动记忆初始中英文" description="同名程序共用 Shift 切换偏好，不保存窗口标题或网页。">
