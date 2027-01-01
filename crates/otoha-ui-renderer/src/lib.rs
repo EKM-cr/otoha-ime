@@ -2537,7 +2537,7 @@ mod tests {
         assert_eq!(&"这个攻势其实明天非常猛烈"[s1..e1], "明");
         assert_eq!(multi.dist_from_end, 8);
 
-        // 2) 自适应 EWMA 手速 + 连打期静默蓄能 + 拉锯回原样自动抵消 + 停手一次性净差异播报
+        // 2) 0ms 即时同步触发 + 按距离梯度缩放 + 同位置 280ms 防反复重燃
         let mut r = OtohaUiRenderer::new();
         let push_typing = |r: &mut OtohaUiRenderer, pre: &str, top1: &str, t: u64| {
             let mut snap = sample_snapshot(top1, "", 0);
@@ -2546,39 +2546,34 @@ mod tests {
             r.update_snapshot(snap, t);
         };
 
-        // 模拟高速连打（80ms/键），EWMA 迅速自适应压低停手窗口
-        push_typing(&mut r, "ve'ge'qr'li", "这个圈里", 0);
-        push_typing(&mut r, "ve'ge'qr'li'ru", "这个圈里如", 80);
-        push_typing(&mut r, "ve'ge'qr'li'ru'go", "这个圈里如果", 160);
-        // 发生前文拉锯：圈里 -> 权力 -> 权利 -> 圈里（回到原样！）
-        push_typing(&mut r, "ve'ge'qr'li'ru'go'de", "这个权力如果得", 240);
-        assert!(r.motion.diff_anim.is_none(), "must stay silent during rapid typing");
-        assert!(r.motion.pending_revision.is_some());
-        push_typing(&mut r, "ve'ge'qr'li'ru'go'de'bu", "这个权利如果得不", 320);
-        assert!(r.motion.diff_anim.is_none(), "must not flicker mid-burst");
-        push_typing(&mut r, "ve'ge'qr'li'ru'go'de'bu'dc", "这个圈里如果得不到", 400);
-        // 停手超过 settle_delay_ms 后：圈里 -> 圈里 净差异为空，彻底不闪并归零
-        let delay = r.motion.settle_delay_ms();
-        assert!((130..=260).contains(&delay), "adapted delay={delay}ms");
-        let _ = r.measure(400 + delay + 10);
-        assert!(
-            r.motion.diff_anim.is_none(),
-            "oscillation returning to anchor must cancel silently without flashing"
-        );
-        assert_eq!(r.measure(400 + delay + 20).needs_next_frame, 0);
+        // 紧贴光标（dist == 1）：0ms 即时极淡底纹，零垂直跳动
+        push_typing(&mut r, "wo'zai'gong'yuan'qia", "我在公园洽", 0);
+        push_typing(&mut r, "wo'zai'gong'yuan'qian", "我在公元前", 200);
+        let near_diff = r.motion.diff_anim.expect("dist=1 should trigger immediately at 0ms");
+        assert_eq!(near_diff.start_ms, 200);
+        assert_eq!(near_diff.lift_px, 0.0);
+        assert_eq!(near_diff.glyph_alpha(230), 1.0);
+        assert!(near_diff.glow_peak_mul < 0.35);
 
-        // 再次连打发生真实远端净改写：圈里 -> 权利 -> 权力，停手瞬间单次清晰亮起「权力」
-        push_typing(&mut r, "ve'ge'qr'li'ru'go'de'bu'dc'yz", "这个权利如果得不到有", 900);
-        push_typing(&mut r, "ve'ge'qr'li'ru'go'de'bu'dc'yz'xn", "这个权力如果得不到有效", 980);
-        assert!(r.motion.diff_anim.is_none(), "still silent before pause");
-        let delay2 = r.motion.settle_delay_ms();
-        let m_fire = r.measure(980 + delay2 + 5);
-        assert_eq!(m_fire.needs_next_frame, 1);
-        let diff = r.motion.diff_anim.expect("must fire once after typing pauses");
-        let (ds, de) = diff.active_spans()[0];
-        assert_eq!(&"这个权力如果得不到有效"[ds..de], "权力");
-        assert!(diff.lift_px > 2.0, "far revision should lift clearly");
-        assert_eq!(r.measure(980 + delay2 + 340).needs_next_frame, 0);
+        // 远端翻盘（dist >= 4）：0ms 立刻清晰亮起「权力」，随后 280ms 内同一位置来回拉锯不重燃闪烁
+        push_typing(&mut r, "ve'ge'qr'li'ru'go'de", "这个圈里如果得", 600);
+        push_typing(&mut r, "ve'ge'qr'li'ru'go'de'bu", "这个权力如果得不", 680);
+        let far_diff = r.motion.diff_anim.expect("far revision must trigger immediately at 0ms");
+        assert_eq!(far_diff.start_ms, 680);
+        let (ds, de) = far_diff.active_spans()[0];
+        assert_eq!(&"这个权力如果得不"[ds..de], "权力");
+        assert!(far_diff.lift_px > 2.0);
+        assert!(far_diff.glow_peak_mul > near_diff.glow_peak_mul * 3.0);
+
+        // +80ms 后同一位置「权力 -> 权利 -> 权力」拉锯：沿用首次动效不重复闪烁重启
+        push_typing(&mut r, "ve'ge'qr'li'ru'go'de'bu'dc", "这个权利如果得不到", 760);
+        push_typing(&mut r, "ve'ge'qr'li'ru'go'de'bu'dc'yz", "这个权力如果得不到有", 840);
+        assert_eq!(
+            r.motion.diff_anim.unwrap().start_ms,
+            680,
+            "same-span oscillation within 280ms must not re-trigger flicker"
+        );
+        assert_eq!(r.measure(1020).needs_next_frame, 0);
     }
 
     #[test]

@@ -352,6 +352,12 @@ impl DiffSpanAnim {
         (raw * self.glow_peak_mul).clamp(0.0, 1.0)
     }
 
+    pub fn overlaps_any(&self, other: &[(usize, usize)]) -> bool {
+        self.active_spans().iter().any(|&(a0, a1)| {
+            other.iter().any(|&(b0, b1)| a1 > b0 && a0 < b1)
+        })
+    }
+
     pub fn is_active(&self, now_ms: u64) -> bool {
         let total = self.lift_duration_ms.max(self.glow_duration_ms);
         self.span_count > 0 && total > 0 && now_ms.saturating_sub(self.start_ms) < total
@@ -518,13 +524,6 @@ fn build_prefix_revision_anim(rev: PrefixRevision, now_ms: u64) -> DiffSpanAnim 
     }
 }
 
-/// 连打蓄能槽：锁存本轮连打首次发生前文改写前的基准候选，等用户按自身手速停手后一次性净差异播报。
-#[derive(Debug, Clone)]
-pub struct PendingPrefixRevision {
-    pub anchor_top1: String,
-    pub trigger_ms: u64,
-}
-
 /// 计算剥离分词撇号与空格后的有效预编辑字符数，避免音节合并增减 `'` 干扰追加/退格判定。
 fn effective_preedit_len(preedit: &str) -> usize {
     preedit
@@ -558,20 +557,10 @@ pub const PAGE_GLIDE_MS: u64 = 90;
 
 pub const DIFF_LIFT_MS: u64 = 145;
 pub const DIFF_GLOW_MS: u64 = 280;
-/// 紧贴光标（dist == 1）极淡底纹持续时长与近处防连续重燃冷却窗口。
+/// 紧贴光标（dist == 1）极淡底纹持续时长、近处冷却窗口与同位置拉锯防重燃窗口。
 pub const PREFIX_NEAR_GLOW_MS: u64 = 165;
 pub const PREFIX_NEAR_COOLDOWN_MS: u64 = 180;
-
-/// 在线击键节奏估计（EWMA）与停手确认窗口参数。
-pub const KEY_EWMA_INIT_MS: f32 = 120.0;
-pub const KEY_EWMA_ALPHA: f32 = 0.25;
-pub const KEY_EWMA_MIN_MS: f32 = 55.0;
-pub const KEY_EWMA_MAX_MS: f32 = 260.0;
-pub const KEY_DT_MIN_MS: u64 = 25;
-pub const KEY_DT_MAX_MS: u64 = 600;
-pub const SETTLE_MULTIPLIER: f32 = 1.85;
-pub const SETTLE_DELAY_MIN_MS: u64 = 130;
-pub const SETTLE_DELAY_MAX_MS: u64 = 340;
+pub const PREFIX_SAME_SPAN_COOLDOWN_MS: u64 = 280;
 
 /// 二维矩阵面板与胶囊弹簧参数（胶囊采用轻微欠阻尼，面板严格临界阻尼）。
 pub const MATRIX_EXPAND_MS: u64 = 190;
@@ -817,9 +806,6 @@ pub struct MotionState {
     pub page_slide_x: Tween,
     pub page_alpha: Tween,
     pub diff_anim: Option<DiffSpanAnim>,
-    pub pending_revision: Option<PendingPrefixRevision>,
-    pub last_typing_ms: Option<u64>,
-    pub key_interval_ewma_ms: f32,
     pub hover: HoverTransition,
     pub prev_top1: String,
     pub prev_preedit: String,
@@ -866,9 +852,6 @@ impl Default for MotionState {
             page_slide_x: Tween::constant(0.0),
             page_alpha: Tween::constant(1.0),
             diff_anim: None,
-            pending_revision: None,
-            last_typing_ms: None,
-            key_interval_ewma_ms: KEY_EWMA_INIT_MS,
             hover: HoverTransition::default(),
             prev_top1: String::new(),
             prev_preedit: String::new(),
@@ -905,45 +888,10 @@ impl MotionState {
         self.phase == VisibilityPhase::Visible
     }
 
-    /// 基于在线 EWMA 击键间隔计算的自适应停手确认延迟（130..=340ms）。
-    pub fn settle_delay_ms(&self) -> u64 {
-        ((self.key_interval_ewma_ms * SETTLE_MULTIPLIER).round() as u64)
-            .clamp(SETTLE_DELAY_MIN_MS, SETTLE_DELAY_MAX_MS)
-    }
-
-    fn record_typing_cadence(&mut self, now_ms: u64) {
-        if let Some(prev_t) = self.last_typing_ms {
-            let dt = now_ms.saturating_sub(prev_t);
-            if (KEY_DT_MIN_MS..=KEY_DT_MAX_MS).contains(&dt) {
-                self.key_interval_ewma_ms = (self.key_interval_ewma_ms * (1.0 - KEY_EWMA_ALPHA)
-                    + (dt as f32) * KEY_EWMA_ALPHA)
-                    .clamp(KEY_EWMA_MIN_MS, KEY_EWMA_MAX_MS);
-            }
-        }
-        self.last_typing_ms = Some(now_ms);
-    }
-
-    /// 同步退场收敛与到点停手前文净差异播报。
+    /// 若退场动画已结束则收敛为 Hidden。
     pub fn sync_phase(&mut self, now_ms: u64) {
         if self.phase == VisibilityPhase::Exiting && !self.is_drawable(now_ms) {
             self.hide_immediate();
-            return;
-        }
-        if self.phase == VisibilityPhase::Visible
-            && !self.matrix_mode
-            && let Some(pending) = &self.pending_revision
-            && now_ms >= pending.trigger_ms
-        {
-            let pending = self.pending_revision.take().unwrap();
-            if let Some(rev) = compute_prefix_revision(&pending.anchor_top1, &self.prev_top1) {
-                let near_throttled = rev.dist_from_end <= 1
-                    && self.diff_anim.is_some_and(|d| {
-                        pending.trigger_ms.saturating_sub(d.start_ms) < PREFIX_NEAR_COOLDOWN_MS
-                    });
-                if !near_throttled {
-                    self.diff_anim = Some(build_prefix_revision_anim(rev, pending.trigger_ms));
-                }
-            }
         }
     }
 
@@ -961,8 +909,6 @@ impl MotionState {
         self.page_slide_x.snap(0.0);
         self.page_alpha.snap(1.0);
         self.diff_anim = None;
-        self.pending_revision = None;
-        self.last_typing_ms = None;
         self.hover.clear();
         self.prev_top1.clear();
         self.prev_preedit.clear();
@@ -1029,8 +975,6 @@ impl MotionState {
         self.exit_y
             .start(cur_y, cur_y + dy_delta, now_ms, dur_ms, Easing::EaseInQuad);
         self.diff_anim = None;
-        self.pending_revision = None;
-        self.last_typing_ms = None;
         self.prev_top1.clear();
         self.prev_preedit.clear();
         self.prev_preedit_len = 0;
@@ -1084,7 +1028,6 @@ impl MotionState {
             self.page_slide_x.snap(0.0);
             self.page_alpha.snap(1.0);
             self.diff_anim = None;
-            self.pending_revision = None;
             self.hover.clear();
             self.matrix_pill.hide();
             self.matrix_expand.snap(0.0);
@@ -1160,12 +1103,7 @@ impl MotionState {
                 }
             }
             self.diff_anim = None;
-            self.pending_revision = None;
-            self.last_typing_ms = Some(now_ms);
         } else {
-            if preedit != self.prev_preedit {
-                self.record_typing_cadence(now_ms);
-            }
             // 持续显示期间：面板外框严格临界阻尼 + 非对称刚度与高速连打微小收缩防抖
             let cur_w = self.panel_w.value(now_ms);
             let cur_h = self.panel_h.value(now_ms);
@@ -1270,22 +1208,20 @@ impl MotionState {
                 reduced_motion,
             );
 
-            // 差异字柔光：
-            // 1) 同长原地替换（如 Tab 整句轮换）：立即 0ms 触发 3.5px 轻浮 + 280ms 柔光
-            // 2) 追加打字引发前文自动纠错：连打期间静默蓄能并顺延停手时刻，待手指按 EWMA 节奏停稳后
-            //    一次性对 (anchor_top1 -> 最终 top1) 做净差异播报，消除长句拉锯反复闪烁
+            // 差异字柔光（全部 0ms 即时同步触发，零拖沓感）：
+            // 1) 同长原地替换（如 Tab 整句轮换）：3.5px 轻浮 + 280ms 柔光
+            // 2) 追加打字引发前文自动纠错：按距光标距离连续缩放强度 + 多段独立高亮；
+            //    若 280ms 内同一位置反复拉锯（或 dist==1 在 180ms 冷却内），不重复重燃闪烁
             if reduced_motion || page_dir != 0.0 || preedit_len < self.prev_preedit_len {
                 self.diff_anim = None;
-                self.pending_revision = None;
             } else if let Some(curr) = top1_text
                 && !self.prev_top1.is_empty()
+                && curr != self.prev_top1
             {
                 if preedit_len == self.prev_preedit_len {
-                    if curr != self.prev_top1
-                        && let Some((start_byte, end_byte)) =
-                            compute_utf8_diff_span(&self.prev_top1, curr)
+                    if let Some((start_byte, end_byte)) =
+                        compute_utf8_diff_span(&self.prev_top1, curr)
                     {
-                        self.pending_revision = None;
                         self.diff_anim = Some(DiffSpanAnim::single(
                             start_byte,
                             end_byte,
@@ -1296,20 +1232,17 @@ impl MotionState {
                             1.0,
                         ));
                     }
-                } else {
-                    // preedit_len > self.prev_preedit_len：连续追加打字
-                    let delay = self.settle_delay_ms();
-                    if let Some(pending) = &mut self.pending_revision {
-                        // 仍在连续敲键中：顺延停手播报时刻，保持静默不闪烁
-                        pending.trigger_ms = now_ms.saturating_add(delay);
-                    } else if curr != self.prev_top1
-                        && compute_prefix_revision(&self.prev_top1, curr).is_some()
-                    {
-                        // 首次发现前文改写：锁存改写前基准，静默等待用户停手
-                        self.pending_revision = Some(PendingPrefixRevision {
-                            anchor_top1: self.prev_top1.clone(),
-                            trigger_ms: now_ms.saturating_add(delay),
+                } else if let Some(rev) = compute_prefix_revision(&self.prev_top1, curr) {
+                    let near_throttled = rev.dist_from_end <= 1
+                        && self.diff_anim.is_some_and(|d| {
+                            now_ms.saturating_sub(d.start_ms) < PREFIX_NEAR_COOLDOWN_MS
                         });
+                    let same_span_throttled = self.diff_anim.is_some_and(|d| {
+                        now_ms.saturating_sub(d.start_ms) < PREFIX_SAME_SPAN_COOLDOWN_MS
+                            && d.overlaps_any(rev.active_spans())
+                    });
+                    if !near_throttled && !same_span_throttled {
+                        self.diff_anim = Some(build_prefix_revision_anim(rev, now_ms));
                     }
                 }
             }
@@ -1412,7 +1345,6 @@ impl MotionState {
             self.page_slide_x.snap(0.0);
             self.page_alpha.snap(1.0);
             self.diff_anim = None;
-            self.pending_revision = None;
             self.hover.clear();
             self.matrix_viewport_slide_x.snap(0.0);
             self.matrix_col_scroll_slide = None;
@@ -1561,8 +1493,6 @@ impl MotionState {
         self.matrix_panel_h.snap(ch, now_ms);
         self.matrix_pill.freeze(now_ms);
         self.hover.clear();
-        self.pending_revision = None;
-        self.last_typing_ms = None;
         self.caret_pulse.snap(0.0);
         self.matrix_viewport_slide_x.snap(0.0);
         self.matrix_col_scroll_slide = None;
@@ -1658,7 +1588,6 @@ impl MotionState {
                         || self.hover.is_active(now_ms)
                         || self.page_slide_x.is_active(now_ms)
                         || self.page_alpha.is_active(now_ms)
-                        || self.pending_revision.is_some()
                         || self.diff_anim.is_some_and(|d| d.is_active(now_ms))
                 }
             }
