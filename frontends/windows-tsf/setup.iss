@@ -89,7 +89,7 @@ Name: "{commonprograms}\音羽\音羽工具箱"; Filename: "{app}\Otoha-Settings
 Name: "{commonprograms}\音羽\音羽试打"; Filename: "{app}\otoha-preview.exe"
 
 [UninstallRun]
-Filename: "{app}\otoha-profile.exe"; Parameters: "--disable"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "OtohaDisable"
+Filename: "{app}\otoha-profile.exe"; Parameters: "--disable-installed"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "OtohaDisable"
 
 [Code]
 function GetFileAttributes(Path: String): LongWord;
@@ -123,7 +123,7 @@ var Code: Integer;
 begin
   if Step = ssPostInstall then begin
     if not ExecAsOriginalUser(ExpandConstant('{app}\otoha-profile.exe'),
-        '--enable', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code)
+        '--enable-installed', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code)
        or (Code <> 0) then begin
       Log('音羽已安装，当前用户的键盘启用状态未确认。');
       SuppressibleMsgBox('请在 Windows 语言设置的中文（简体）键盘中添加「音羽全拼 (Otoha)」。',

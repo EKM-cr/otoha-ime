@@ -17,8 +17,17 @@ try {
     $metadata = cargo metadata --locked --no-deps --format-version 1
     if ($LASTEXITCODE) { throw '读取 Cargo 工作区失败。' }
     $target = ($metadata | ConvertFrom-Json).target_directory
-    cargo build --locked --release -p otoha-rt --example otoha-tsf-engine
-    if ($LASTEXITCODE) { throw '离线引擎编译失败。' }
+    # 显式指定目标，静态运行库只作用于目标程序，不影响宿主过程宏。
+    $triple = 'x86_64-pc-windows-msvc'
+    $previous = $env:CARGO_ENCODED_RUSTFLAGS
+    try {
+        $flags = if ($previous) { $previous } else { ($env:RUSTFLAGS -split '\s+' | Where-Object { $_ }) -join [char]31 }
+        $env:CARGO_ENCODED_RUSTFLAGS = (@($flags, '-Ctarget-feature=+crt-static') | Where-Object { $_ }) -join [char]31
+        cargo build --locked --release --target $triple -p otoha-rt --example otoha-tsf-engine
+        if ($LASTEXITCODE) { throw '离线引擎编译失败。' }
+    } finally {
+        $env:CARGO_ENCODED_RUSTFLAGS = $previous
+    }
 
     $options = @('-S', $PSScriptRoot, '-B', $build, '-A', 'x64', '-DBUILD_TESTING=ON')
     if ($Generator) { $options += @('-G', $Generator) }
@@ -28,7 +37,7 @@ try {
     if ($LASTEXITCODE) { throw 'Windows 前端编译失败。' }
 
     $bin = Join-Path $build 'Release'
-    $engine = Join-Path $target 'release/examples/otoha-tsf-engine.exe'
+    $engine = Join-Path $target "$triple/release/examples/otoha-tsf-engine.exe"
     Copy-Item -LiteralPath $engine -Destination $bin -Force
     $dest = Join-Path $bin 'model.omp'
     if ($dest -ne $omp) { Copy-Item -LiteralPath $omp -Destination $dest -Force }
