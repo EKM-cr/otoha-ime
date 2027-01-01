@@ -374,11 +374,20 @@ pub fn compute_utf8_diff_span(prev: &str, curr: &str) -> Option<(usize, usize)> 
     }
 }
 
+/// 前文自动纠错命中的精确字节区间及该区间右端距句尾（光标）的字符距离。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefixRevision {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub dist_from_end: usize,
+}
+
 /// 检测连续追加打字时神经模型对「已成型前文」的局部动态纠错区间（排除末尾新追加或正在拼写的字）。
 /// - 当候选字数增加（`curr_len > prev_len`）：检查旧候选全部 `prev_len` 个已成型前文；
 /// - 当候选字数不变或因音节合并微减（`curr_len <= prev_len`）：排除末尾正在敲写的最后一个字，检查前 `curr_len - 1` 个已成型前文；
 /// - 要求比较区间至少含 2 个字且至少保留 1 个未变动锚点字，避免整句无关重写大面积闪烁。
-pub fn compute_prefix_revision_span(prev: &str, curr: &str) -> Option<(usize, usize)> {
+/// - 返回 `dist_from_end = curr_len - tail`，用于按距光标远近连续缩放动画强度。
+pub fn compute_prefix_revision(prev: &str, curr: &str) -> Option<PrefixRevision> {
     if prev.is_empty() || curr.is_empty() {
         return None;
     }
@@ -423,9 +432,40 @@ pub fn compute_prefix_revision_span(prev: &str, curr: &str) -> Option<(usize, us
         curr.len()
     };
     if start_byte < end_byte {
-        Some((start_byte, end_byte))
+        Some(PrefixRevision {
+            start_byte,
+            end_byte,
+            dist_from_end: curr_len.saturating_sub(tail).max(1),
+        })
     } else {
         None
+    }
+}
+
+/// 根据前文改写位置距句尾（光标）的字符距离构造渐进强度的差异动效：
+/// - `dist == 1`（紧贴光标）：零垂直跳动、仅极淡底纹，不干扰当前视线焦点；
+/// - `dist >= 2`：随距离平滑增强上浮幅度与柔光显著度，远端（`>= 4`）清晰提示前文翻盘。
+fn build_prefix_revision_anim(rev: PrefixRevision, now_ms: u64) -> DiffSpanAnim {
+    if rev.dist_from_end <= 1 {
+        return DiffSpanAnim {
+            start_byte: rev.start_byte,
+            end_byte: rev.end_byte,
+            start_ms: now_ms,
+            lift_duration_ms: 0,
+            glow_duration_ms: PREFIX_NEAR_GLOW_MS,
+            lift_px: 0.0,
+            glow_peak_mul: 0.26,
+        };
+    }
+    let far = ((rev.dist_from_end - 1) as f32 / 3.0).clamp(0.0, 1.0);
+    DiffSpanAnim {
+        start_byte: rev.start_byte,
+        end_byte: rev.end_byte,
+        start_ms: now_ms,
+        lift_duration_ms: 110 + (35.0 * far).round() as u64,
+        glow_duration_ms: 210 + (90.0 * far).round() as u64,
+        lift_px: 0.7 + 1.5 * far,
+        glow_peak_mul: 0.42 + 0.50 * far,
     }
 }
 
@@ -462,8 +502,9 @@ pub const PAGE_GLIDE_MS: u64 = 90;
 
 pub const DIFF_LIFT_MS: u64 = 145;
 pub const DIFF_GLOW_MS: u64 = 280;
-pub const PREFIX_DIFF_LIFT_MS: u64 = 145;
-pub const PREFIX_DIFF_GLOW_MS: u64 = 300;
+/// 紧贴光标（dist == 1）极淡底纹持续时长与近处防连续重燃冷却窗口。
+pub const PREFIX_NEAR_GLOW_MS: u64 = 165;
+pub const PREFIX_NEAR_COOLDOWN_MS: u64 = 180;
 
 /// 二维矩阵面板与胶囊弹簧参数（胶囊采用轻微欠阻尼，面板严格临界阻尼）。
 pub const MATRIX_EXPAND_MS: u64 = 190;
@@ -1135,18 +1176,16 @@ impl MotionState {
                         });
                     }
                 } else if preedit_len > self.prev_preedit_len {
-                    if let Some((start_byte, end_byte)) =
-                        compute_prefix_revision_span(&self.prev_top1, curr)
-                    {
-                        self.diff_anim = Some(DiffSpanAnim {
-                            start_byte,
-                            end_byte,
-                            start_ms: now_ms,
-                            lift_duration_ms: PREFIX_DIFF_LIFT_MS,
-                            glow_duration_ms: PREFIX_DIFF_GLOW_MS,
-                            lift_px: 2.4,
-                            glow_peak_mul: 0.95,
-                        });
+                    if let Some(rev) = compute_prefix_revision(&self.prev_top1, curr) {
+                        // 紧贴光标（dist == 1）在 180ms 冷却期内不重复触发，避免高速连打形成频闪；
+                        // 远端纠错（dist >= 2）始终按距离缩放正常提示。
+                        let near_throttled = rev.dist_from_end <= 1
+                            && self.diff_anim.is_some_and(|d| {
+                                now_ms.saturating_sub(d.start_ms) < PREFIX_NEAR_COOLDOWN_MS
+                            });
+                        if !near_throttled {
+                            self.diff_anim = Some(build_prefix_revision_anim(rev, now_ms));
+                        }
                     }
                 } else {
                     self.diff_anim = None;
