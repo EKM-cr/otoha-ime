@@ -374,8 +374,10 @@ pub fn compute_utf8_diff_span(prev: &str, curr: &str) -> Option<(usize, usize)> 
     }
 }
 
-/// 检测连续追加打字时神经模型对「已有前文」的局部动态纠错区间（排除末尾新追加字符）。
-/// 要求 `prev` 至少含 2 个字且与新前缀至少共享 1 个未变动锚点字，避免整句重写大面积闪烁。
+/// 检测连续追加打字时神经模型对「已成型前文」的局部动态纠错区间（排除末尾新追加或正在拼写的字）。
+/// - 当候选字数增加（`curr_len > prev_len`）：检查旧候选全部 `prev_len` 个已成型前文；
+/// - 当候选字数不变或因音节合并微减（`curr_len <= prev_len`）：排除末尾正在敲写的最后一个字，检查前 `curr_len - 1` 个已成型前文；
+/// - 要求比较区间至少含 2 个字且至少保留 1 个未变动锚点字，避免整句无关重写大面积闪烁。
 pub fn compute_prefix_revision_span(prev: &str, curr: &str) -> Option<(usize, usize)> {
     if prev.is_empty() || curr.is_empty() {
         return None;
@@ -383,20 +385,26 @@ pub fn compute_prefix_revision_span(prev: &str, curr: &str) -> Option<(usize, us
     let prev_chars: Vec<(usize, char)> = prev.char_indices().collect();
     let curr_chars: Vec<(usize, char)> = curr.char_indices().collect();
     let prev_len = prev_chars.len();
-    if prev_len < 2 || curr_chars.len() <= prev_len {
+    let curr_len = curr_chars.len();
+    let compare_len = if curr_len > prev_len {
+        prev_len
+    } else {
+        curr_len.saturating_sub(1).min(prev_len)
+    };
+    if compare_len < 2 {
         return None;
     }
 
     let mut prefix = 0usize;
-    while prefix < prev_len && prev_chars[prefix].1 == curr_chars[prefix].1 {
+    while prefix < compare_len && prev_chars[prefix].1 == curr_chars[prefix].1 {
         prefix += 1;
     }
-    if prefix >= prev_len {
-        // 前缀完全一致，仅在末尾自然延长
+    if prefix >= compare_len {
+        // 已成型前文完全一致，仅末尾自然延长或补全当前音节
         return None;
     }
 
-    let mut tail = prev_len;
+    let mut tail = compare_len;
     while tail > prefix && prev_chars[tail - 1].1 == curr_chars[tail - 1].1 {
         tail -= 1;
     }
@@ -404,17 +412,29 @@ pub fn compute_prefix_revision_span(prev: &str, curr: &str) -> Option<(usize, us
         return None;
     }
     // 至少保留 1 个未变动锚点字，排除整句无关重构
-    if prefix == 0 && tail == prev_len {
+    if prefix == 0 && tail == compare_len {
         return None;
     }
 
     let start_byte = curr_chars[prefix].0;
-    let end_byte = curr_chars[tail].0;
+    let end_byte = if tail < curr_len {
+        curr_chars[tail].0
+    } else {
+        curr.len()
+    };
     if start_byte < end_byte {
         Some((start_byte, end_byte))
     } else {
         None
     }
+}
+
+/// 计算剥离分词撇号与空格后的有效预编辑字符数，避免音节合并增减 `'` 干扰追加/退格判定。
+fn effective_preedit_len(preedit: &str) -> usize {
+    preedit
+        .chars()
+        .filter(|&c| c != '\'' && c != ' ')
+        .count()
 }
 
 pub const ENTRANCE_MS: u64 = 135;
@@ -442,8 +462,8 @@ pub const PAGE_GLIDE_MS: u64 = 90;
 
 pub const DIFF_LIFT_MS: u64 = 145;
 pub const DIFF_GLOW_MS: u64 = 280;
-pub const PREFIX_DIFF_LIFT_MS: u64 = 120;
-pub const PREFIX_DIFF_GLOW_MS: u64 = 240;
+pub const PREFIX_DIFF_LIFT_MS: u64 = 145;
+pub const PREFIX_DIFF_GLOW_MS: u64 = 300;
 
 /// 二维矩阵面板与胶囊弹簧参数（胶囊采用轻微欠阻尼，面板严格临界阻尼）。
 pub const MATRIX_EXPAND_MS: u64 = 190;
@@ -892,7 +912,7 @@ impl MotionState {
     ) {
         let prev_phase = self.phase;
         let prev_was_matrix = self.matrix_mode && prev_phase == VisibilityPhase::Visible;
-        let preedit_len = preedit.chars().count();
+        let preedit_len = effective_preedit_len(preedit);
         self.phase = VisibilityPhase::Visible;
         self.matrix_mode = false;
 
@@ -1124,8 +1144,8 @@ impl MotionState {
                             start_ms: now_ms,
                             lift_duration_ms: PREFIX_DIFF_LIFT_MS,
                             glow_duration_ms: PREFIX_DIFF_GLOW_MS,
-                            lift_px: 1.2,
-                            glow_peak_mul: 0.78,
+                            lift_px: 2.4,
+                            glow_peak_mul: 0.95,
                         });
                     }
                 } else {

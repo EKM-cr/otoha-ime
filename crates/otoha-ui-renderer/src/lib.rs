@@ -2512,14 +2512,25 @@ mod tests {
 
     #[test]
     fn prefix_revision_triggers_subtle_diff_glow_without_matching_tail() {
+        // 1) 字数增长时命中前文改写，末尾延长不误触
         let span = compute_prefix_revision_span("我在公园", "我在公元前").unwrap();
         assert_eq!(&"我在公元前"[span.0..span.1], "元");
         assert_eq!(compute_prefix_revision_span("我在公园", "我在公园里"), None);
         assert_eq!(compute_prefix_revision_span("我园", "你元前"), None);
 
+        // 2) 同字数补全末尾音节触发前文翻盘（如 qia->qian / kaihu->kaihui），末尾正在拼的字不闪
+        let same_len = compute_prefix_revision_span("我在公园洽", "我在公元前").unwrap();
+        assert_eq!(&"我在公元前"[same_len.0..same_len.1], "元");
+        let same_len_phrase =
+            compute_prefix_revision_span("我去找网名开护", "我去找王明开会").unwrap();
+        assert_eq!(&"我去找王明开会"[same_len_phrase.0..same_len_phrase.1], "王明");
+        // 仅末尾音节成型变化、前文未改时不触发
+        assert_eq!(compute_prefix_revision_span("我在公园洽", "我在公园前"), None);
+
+        // 3) 端到端：含音节合并撇号减少（yu'a -> yuan）与同字数尾字母翻盘均能准确触发
         let mut r = OtohaUiRenderer::new();
-        let mut s1 = sample_snapshot("我在公园", "", 0);
-        s1.preedit = "wo'zai'gong'yuan".into();
+        let mut s1 = sample_snapshot("我在公园洽", "", 0);
+        s1.preedit = "wo'zai'gong'yuan'qia".into();
         s1.preedit_cursor = Some(s1.preedit.len());
         r.update_snapshot(s1, 0);
 
@@ -2528,11 +2539,11 @@ mod tests {
         s2.preedit_cursor = Some(s2.preedit.len());
         r.update_snapshot(s2, 200);
 
-        let diff = r.motion.diff_anim.expect("prefix revision should trigger diff_anim");
+        let diff = r.motion.diff_anim.expect("same-len syllable completion should trigger diff_anim");
         assert_eq!(&"我在公元前"[diff.start_byte..diff.end_byte], "元");
-        assert!((diff.lift_px - 1.2).abs() < 0.01);
-        assert!(diff.glow_intensity(240) > 0.3);
-        assert!(!diff.is_active(460));
+        assert!((diff.lift_px - 2.4).abs() < 0.01);
+        assert!(diff.glow_intensity(245) > 0.4);
+        assert!(!diff.is_active(520));
     }
 
     #[test]
