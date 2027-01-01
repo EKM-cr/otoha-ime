@@ -63,6 +63,12 @@ Source: "{#Bin}\otoha-tsf-engine.exe"; DestDir: "{app}"; Flags: ignoreversion re
 Source: "{#Bin}\otoha-profile.exe"; DestDir: "{app}"; Flags: ignoreversion uninsrestartdelete
 Source: "{#Bin}\otoha-preview.exe"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "{#Bin}\Otoha-Settings.exe"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
+Source: "{#Bin}\Microsoft.Web.WebView2.Core.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
+Source: "{#Bin}\Microsoft.Web.WebView2.WinForms.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
+Source: "{#Bin}\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
+Source: "{#Bin}\LICENSE-WebView2.txt"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
+Source: "{#Bin}\LICENSE-Geist.txt"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
+Source: "{#Bin}\LICENSE-GeistMono.txt"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "{#Model}\manifest.json"; DestDir: "{app}\model.omp"; Flags: ignoreversion
 Source: "{#Model}\lexicon.olex"; DestDir: "{app}\model.omp"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "{#Model}\weights.safetensors"; DestDir: "{app}\model.omp"; Flags: ignoreversion restartreplace uninsrestartdelete
