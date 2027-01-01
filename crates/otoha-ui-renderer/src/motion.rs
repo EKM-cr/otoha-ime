@@ -1,4 +1,6 @@
-//! WinUI 3 / Fluent 2 临界阻尼物理弹簧、极速呼出/退场与 Tab 差异字状态机。
+//! WinUI 3 / Fluent 2 双阻尼解析物理弹簧、防抖面板、前缀纠错微光与二维矩阵动效状态机。
+
+use crate::layout::LogicalRect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Easing {
@@ -6,7 +8,7 @@ pub enum Easing {
     FluentDecel,
     /// Fluent Spring Glide: cubic-bezier(0.16, 1.0, 0.3, 1.0)
     FluentSpring,
-    /// 平滑衰减（用于青蓝柔光淡出）
+    /// 平滑衰减（用于青蓝/微樱柔光与光标脉冲淡出）
     EaseOutQuad,
     /// WinUI 3 极短退场加速曲线（Accelerate）
     EaseInQuad,
@@ -132,14 +134,15 @@ impl Tween {
     }
 }
 
-/// 解析解临界阻尼弹簧（ζ = 1.0，零过冲、速度守恒、任意 dt 数值稳定）。
-/// 连打或快速选词切换目标时保留当前动量，彻底消除贝塞尔重启带来的顿挫感。
+/// 广义解析解二阶弹簧（支持临界阻尼 ζ = 1.0 零过冲与轻微欠阻尼 0 < ζ < 1 细腻弹性余韵）。
+/// 连打或快速选词切换目标时保持速度守恒，任意时间步长数值稳定。
 #[derive(Debug, Clone, Copy)]
 pub struct Spring {
     pos: f32,
     vel: f32,
     target: f32,
     omega: f32,
+    zeta: f32,
     last_ms: u64,
     active: bool,
 }
@@ -151,6 +154,7 @@ impl Spring {
             vel: 0.0,
             target: v,
             omega: 36.0,
+            zeta: 1.0,
             last_ms: 0,
             active: false,
         }
@@ -162,6 +166,10 @@ impl Spring {
         self.target = v;
         self.last_ms = now_ms;
         self.active = false;
+    }
+
+    pub fn target(&self) -> f32 {
+        self.target
     }
 
     /// 精确推进至 `now_ms`（同毫秒重复调用幂等，无额外误差）。
@@ -178,12 +186,26 @@ impl Spring {
         }
         let dt = (dt_ms as f32) * 0.001;
         let w = self.omega;
+        let z = self.zeta.clamp(0.2, 1.0);
         let x0 = self.pos - self.target;
         let v0 = self.vel;
-        let exp = (-w * dt).exp();
-        let coeff = v0 + w * x0;
-        let x = (x0 + coeff * dt) * exp;
-        let v = (v0 - coeff * w * dt) * exp;
+
+        let (x, v) = if z >= 0.999 {
+            // 临界阻尼解析解（零过冲）
+            let exp = (-w * dt).exp();
+            let coeff = v0 + w * x0;
+            ((x0 + coeff * dt) * exp, (v0 - coeff * w * dt) * exp)
+        } else {
+            // 欠阻尼解析解（提供克制的单次弹性余韵，速度守恒）
+            let wd = w * (1.0 - z * z).sqrt();
+            let exp = (-z * w * dt).exp();
+            let (sin, cos) = (wd * dt).sin_cos();
+            let b = (v0 + z * w * x0) / wd;
+            let x = exp * (x0 * cos + b * sin);
+            let v = exp * ((b * wd - x0 * z * w) * cos - (x0 * wd + b * z * w) * sin);
+            (x, v)
+        };
+
         if x.abs() < 0.25 && v.abs() < 4.0 {
             (self.target, 0.0, false)
         } else {
@@ -206,12 +228,28 @@ impl Spring {
         self.evaluate(now_ms).0
     }
 
+    pub fn velocity(&self, now_ms: u64) -> f32 {
+        self.evaluate(now_ms).1
+    }
+
     pub fn is_active(&self, now_ms: u64) -> bool {
         self.evaluate(now_ms).2
     }
 
-    /// 速度守恒重定位：先将弹簧推进到 `now_ms` 继承实时位置与速度，再无缝转向 `new_target`。
+    /// 临界阻尼速度守恒重定位。
     pub fn retarget(&mut self, new_target: f32, now_ms: u64, omega: f32, immediate: bool) {
+        self.retarget_with_damping(new_target, now_ms, omega, 1.0, immediate);
+    }
+
+    /// 指定阻尼比的速度守恒重定位：先将弹簧推进到 `now_ms` 继承实时位置与速度，再无缝转向 `new_target`。
+    pub fn retarget_with_damping(
+        &mut self,
+        new_target: f32,
+        now_ms: u64,
+        omega: f32,
+        zeta: f32,
+        immediate: bool,
+    ) {
         if immediate || omega <= 0.0 {
             self.snap(new_target, now_ms);
             return;
@@ -223,12 +261,13 @@ impl Spring {
         }
         self.target = new_target;
         self.omega = omega;
+        self.zeta = zeta.clamp(0.2, 1.0);
         self.last_ms = now_ms;
         self.active = true;
     }
 }
 
-/// 候选 #0 原地替换（如 Tab 整句轮换）时的局部差异字动画状态。
+/// 候选 #0 原地替换（如 Tab 整句轮换）或追加输入引发前文纠错时的局部差异字动画状态。
 #[derive(Debug, Clone, Copy)]
 pub struct DiffSpanAnim {
     pub start_byte: usize,
@@ -236,11 +275,13 @@ pub struct DiffSpanAnim {
     pub start_ms: u64,
     pub lift_duration_ms: u64,
     pub glow_duration_ms: u64,
+    pub lift_px: f32,
+    pub glow_peak_mul: f32,
 }
 
 impl DiffSpanAnim {
     pub fn lift_offset_y(&self, now_ms: u64) -> f32 {
-        if self.lift_duration_ms == 0 {
+        if self.lift_duration_ms == 0 || self.lift_px <= 0.0 {
             return 0.0;
         }
         let elapsed = now_ms.saturating_sub(self.start_ms);
@@ -248,7 +289,7 @@ impl DiffSpanAnim {
             return 0.0;
         }
         let p = Easing::FluentDecel.sample(elapsed as f32 / self.lift_duration_ms as f32);
-        3.5 * (1.0 - p)
+        self.lift_px * (1.0 - p)
     }
 
     pub fn glyph_alpha(&self, now_ms: u64) -> f32 {
@@ -260,11 +301,12 @@ impl DiffSpanAnim {
             return 1.0;
         }
         let p = Easing::FluentDecel.sample(elapsed as f32 / self.lift_duration_ms as f32);
-        0.45 + 0.55 * p
+        let min_alpha = (1.0 - 0.55 * (self.lift_px / 3.5).clamp(0.0, 1.0)).clamp(0.45, 0.92);
+        min_alpha + (1.0 - min_alpha) * p
     }
 
     pub fn glow_intensity(&self, now_ms: u64) -> f32 {
-        if self.glow_duration_ms == 0 {
+        if self.glow_duration_ms == 0 || self.glow_peak_mul <= 0.0 {
             return 0.0;
         }
         let elapsed = now_ms.saturating_sub(self.start_ms);
@@ -273,11 +315,12 @@ impl DiffSpanAnim {
         }
         let t = elapsed as f32 / self.glow_duration_ms as f32;
         // 前 18% 快速亮起，后 82% 平滑衰减至 0
-        if t < 0.18 {
+        let raw = if t < 0.18 {
             Easing::FluentDecel.sample(t / 0.18)
         } else {
             1.0 - Easing::EaseOutQuad.sample((t - 0.18) / 0.82)
-        }
+        };
+        (raw * self.glow_peak_mul).clamp(0.0, 1.0)
     }
 
     pub fn is_active(&self, now_ms: u64) -> bool {
@@ -287,7 +330,7 @@ impl DiffSpanAnim {
 }
 
 /// 精确计算 `curr` 相对于 `prev` 的最小 Unicode 标量差异字节区间 `[start_byte, end_byte)`。
-/// 仅在存在实质变化且非全句完全无关时返回（用于 Tab 局部差异微动效）。
+/// 用于同长原地替换（如 Tab 整句轮换）的局部差异微动效。
 pub fn compute_utf8_diff_span(prev: &str, curr: &str) -> Option<(usize, usize)> {
     if prev.is_empty() || curr.is_empty() || prev == curr {
         return None;
@@ -331,16 +374,292 @@ pub fn compute_utf8_diff_span(prev: &str, curr: &str) -> Option<(usize, usize)> 
     }
 }
 
+/// 检测连续追加打字时神经模型对「已有前文」的局部动态纠错区间（排除末尾新追加字符）。
+/// 要求 `prev` 至少含 2 个字且与新前缀至少共享 1 个未变动锚点字，避免整句重写大面积闪烁。
+pub fn compute_prefix_revision_span(prev: &str, curr: &str) -> Option<(usize, usize)> {
+    if prev.is_empty() || curr.is_empty() {
+        return None;
+    }
+    let prev_chars: Vec<(usize, char)> = prev.char_indices().collect();
+    let curr_chars: Vec<(usize, char)> = curr.char_indices().collect();
+    let prev_len = prev_chars.len();
+    if prev_len < 2 || curr_chars.len() <= prev_len {
+        return None;
+    }
+
+    let mut prefix = 0usize;
+    while prefix < prev_len && prev_chars[prefix].1 == curr_chars[prefix].1 {
+        prefix += 1;
+    }
+    if prefix >= prev_len {
+        // 前缀完全一致，仅在末尾自然延长
+        return None;
+    }
+
+    let mut tail = prev_len;
+    while tail > prefix && prev_chars[tail - 1].1 == curr_chars[tail - 1].1 {
+        tail -= 1;
+    }
+    if prefix >= tail {
+        return None;
+    }
+    // 至少保留 1 个未变动锚点字，排除整句无关重构
+    if prefix == 0 && tail == prev_len {
+        return None;
+    }
+
+    let start_byte = curr_chars[prefix].0;
+    let end_byte = curr_chars[tail].0;
+    if start_byte < end_byte {
+        Some((start_byte, end_byte))
+    } else {
+        None
+    }
+}
+
 pub const ENTRANCE_MS: u64 = 135;
 pub const ENTRANCE_INITIAL_ALPHA: f32 = 0.35;
 pub const EXIT_MS: u64 = 75;
-pub const PANEL_SPRING_OMEGA: f32 = 38.0;
-pub const PILL_SWITCH_OMEGA: f32 = 30.0;
+pub const COMMIT_EXIT_MS: u64 = 65;
+
+/// 单行面板外框严格临界阻尼（零过冲），采用非对称刚度与高速微缩防抖。
+pub const PANEL_EXPAND_OMEGA: f32 = 54.0;
+pub const PANEL_SHRINK_OMEGA: f32 = 34.0;
+pub const PANEL_MICRO_SHRINK_OMEGA: f32 = 22.0;
+pub const PANEL_SHRINK_HOLD_MS: u64 = 140;
+pub const PANEL_MICRO_SHRINK_PX: f32 = 6.0;
+
+/// 焦点胶囊切选采用轻微欠阻尼（~2.0% / ~1–2px 细腻弹性余韵）；连打词长变化保持临界阻尼零过冲。
+pub const PILL_SWITCH_OMEGA: f32 = 36.0;
+pub const PILL_SWITCH_ZETA: f32 = 0.78;
 pub const PILL_TYPING_OMEGA: f32 = 46.0;
+
 pub const CARET_SPRING_OMEGA: f32 = 50.0;
+pub const PREEDIT_SCROLL_OMEGA: f32 = 50.0;
+pub const CARET_PULSE_MS: u64 = 140;
+pub const HOVER_FADE_MS: u64 = 85;
 pub const PAGE_GLIDE_MS: u64 = 90;
+
 pub const DIFF_LIFT_MS: u64 = 145;
 pub const DIFF_GLOW_MS: u64 = 280;
+pub const PREFIX_DIFF_LIFT_MS: u64 = 120;
+pub const PREFIX_DIFF_GLOW_MS: u64 = 240;
+
+/// 二维矩阵面板与胶囊弹簧参数（胶囊采用轻微欠阻尼，面板严格临界阻尼）。
+pub const MATRIX_EXPAND_MS: u64 = 190;
+pub const MATRIX_COLLAPSE_MS: u64 = 90;
+pub const MATRIX_PILL_OMEGA: f32 = 44.0;
+pub const MATRIX_PILL_ZETA: f32 = 0.78;
+pub const MATRIX_PANEL_EXPAND_OMEGA: f32 = 36.0;
+pub const MATRIX_PANEL_RESIZE_OMEGA: f32 = 42.0;
+pub const MATRIX_RETURN_OMEGA: f32 = 44.0;
+pub const MATRIX_VIEWPORT_SLIDE_MS: u64 = 100;
+pub const MATRIX_COL_SCROLL_MS: u64 = 95;
+
+/// 退场语义：普通取消（Esc/退格/失焦）轻沉消散，上屏确认极轻上浮消散。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExitReason {
+    #[default]
+    Cancel = 0,
+    Commit = 1,
+}
+
+/// 2D 矩形速度守恒弹簧：用于二维矩阵高亮胶囊在宽词块格与窄单字格间平滑弹性滑移。
+#[derive(Debug, Clone, Copy)]
+pub struct RectSpring2D {
+    pub x: Spring,
+    pub y: Spring,
+    pub w: Spring,
+    pub h: Spring,
+    pub visible: bool,
+}
+
+impl Default for RectSpring2D {
+    fn default() -> Self {
+        Self::hidden()
+    }
+}
+
+impl RectSpring2D {
+    pub const fn hidden() -> Self {
+        Self {
+            x: Spring::constant(0.0),
+            y: Spring::constant(0.0),
+            w: Spring::constant(0.0),
+            h: Spring::constant(0.0),
+            visible: false,
+        }
+    }
+
+    pub fn snap(&mut self, rect: (f32, f32, f32, f32), now_ms: u64) {
+        self.x.snap(rect.0, now_ms);
+        self.y.snap(rect.1, now_ms);
+        self.w.snap(rect.2, now_ms);
+        self.h.snap(rect.3, now_ms);
+        self.visible = true;
+    }
+
+    pub fn hide(&mut self) {
+        self.visible = false;
+    }
+
+    pub fn freeze(&mut self, now_ms: u64) {
+        if let Some(rect) = self.value(now_ms) {
+            self.snap(rect, now_ms);
+        }
+    }
+
+    /// 速度守恒重定位：连按方向键时完整保留当前动量。
+    pub fn retarget(
+        &mut self,
+        target: (f32, f32, f32, f32),
+        now_ms: u64,
+        omega: f32,
+        zeta: f32,
+        immediate: bool,
+    ) {
+        if !self.visible || immediate || omega <= 0.0 {
+            self.snap(target, now_ms);
+            return;
+        }
+        self.x
+            .retarget_with_damping(target.0, now_ms, omega, zeta, false);
+        self.y
+            .retarget_with_damping(target.1, now_ms, omega, zeta, false);
+        self.w
+            .retarget_with_damping(target.2, now_ms, omega, zeta, false);
+        self.h
+            .retarget_with_damping(target.3, now_ms, omega, zeta, false);
+        self.visible = true;
+    }
+
+    pub fn value(&self, now_ms: u64) -> Option<(f32, f32, f32, f32)> {
+        if !self.visible {
+            return None;
+        }
+        Some((
+            self.x.value(now_ms),
+            self.y.value(now_ms),
+            self.w.value(now_ms).max(0.0),
+            self.h.value(now_ms).max(0.0),
+        ))
+    }
+
+    pub fn is_active(&self, now_ms: u64) -> bool {
+        self.visible
+            && (self.x.is_active(now_ms)
+                || self.y.is_active(now_ms)
+                || self.w.is_active(now_ms)
+                || self.h.is_active(now_ms))
+    }
+}
+
+/// 单个悬停底纹绘制条目（支持新项淡入与旧项淡出双通道叠加）。
+#[derive(Debug, Clone, Copy)]
+pub struct HoverRectOverlay {
+    pub rect: LogicalRect,
+    pub alpha: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HoverTransition {
+    active_rect: Option<LogicalRect>,
+    active_alpha: Tween,
+    fading_rect: Option<LogicalRect>,
+    fading_alpha: Tween,
+}
+
+impl Default for HoverTransition {
+    fn default() -> Self {
+        Self {
+            active_rect: None,
+            active_alpha: Tween::constant(0.0),
+            fading_rect: None,
+            fading_alpha: Tween::constant(0.0),
+        }
+    }
+}
+
+fn rect_approx_eq(a: LogicalRect, b: LogicalRect) -> bool {
+    (a.x - b.x).abs() < 0.5
+        && (a.y - b.y).abs() < 0.5
+        && (a.w - b.w).abs() < 0.5
+        && (a.h - b.h).abs() < 0.5
+}
+
+impl HoverTransition {
+    pub fn clear(&mut self) {
+        self.active_rect = None;
+        self.active_alpha.snap(0.0);
+        self.fading_rect = None;
+        self.fading_alpha.snap(0.0);
+    }
+
+    /// 布局微调后同步当前活跃悬停框坐标而不重置淡入进度。
+    pub fn sync_active_rect(&mut self, rect: Option<LogicalRect>) {
+        match rect {
+            Some(r) if self.active_rect.is_some() => {
+                self.active_rect = Some(r);
+            }
+            None => {
+                self.active_rect = None;
+                self.active_alpha.snap(0.0);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn set_target(&mut self, rect: Option<LogicalRect>, now_ms: u64, reduced_motion: bool) {
+        if let (Some(a), Some(b)) = (self.active_rect, rect)
+            && rect_approx_eq(a, b)
+        {
+            return;
+        }
+        if self.active_rect.is_none() && rect.is_none() {
+            return;
+        }
+        if reduced_motion {
+            self.fading_rect = None;
+            self.fading_alpha.snap(0.0);
+            self.active_rect = rect;
+            self.active_alpha.snap(if rect.is_some() { 1.0 } else { 0.0 });
+            return;
+        }
+
+        if let Some(prev_rect) = self.active_rect {
+            let prev_a = self.active_alpha.value(now_ms).clamp(0.0, 1.0);
+            if prev_a > 0.02 {
+                self.fading_rect = Some(prev_rect);
+                self.fading_alpha
+                    .start(prev_a, 0.0, now_ms, HOVER_FADE_MS, Easing::EaseInQuad);
+            }
+        }
+        if let Some(next_rect) = rect {
+            self.active_rect = Some(next_rect);
+            self.active_alpha
+                .start(0.0, 1.0, now_ms, HOVER_FADE_MS, Easing::FluentDecel);
+        } else {
+            self.active_rect = None;
+            self.active_alpha.snap(0.0);
+        }
+    }
+
+    pub fn overlays(&self, now_ms: u64) -> [Option<HoverRectOverlay>; 2] {
+        let fading = self.fading_rect.and_then(|rect| {
+            let alpha = self.fading_alpha.value(now_ms).clamp(0.0, 1.0);
+            (alpha > 0.01).then_some(HoverRectOverlay { rect, alpha })
+        });
+        let active = self.active_rect.and_then(|rect| {
+            let alpha = self.active_alpha.value(now_ms).clamp(0.0, 1.0);
+            (alpha > 0.01).then_some(HoverRectOverlay { rect, alpha })
+        });
+        [fading, active]
+    }
+
+    pub fn is_active(&self, now_ms: u64) -> bool {
+        self.active_alpha.is_active(now_ms) || self.fading_alpha.is_active(now_ms)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VisibilityPhase {
@@ -354,8 +673,10 @@ pub struct MotionState {
     pub phase: VisibilityPhase,
     pub entrance: Tween,
     pub exit_y: Tween,
+    pub last_exit_reason: ExitReason,
     pub panel_w: Spring,
     pub panel_h: Spring,
+    pub last_panel_expand_ms: u64,
     pub pill_x: Spring,
     pub pill_y: Spring,
     pub pill_w: Spring,
@@ -363,14 +684,33 @@ pub struct MotionState {
     pub pill_visible: bool,
     pub caret_x: Spring,
     pub caret_visible: bool,
+    pub caret_pulse: Tween,
+    pub preedit_scroll_x: Spring,
     pub page_slide_x: Tween,
     pub page_alpha: Tween,
     pub diff_anim: Option<DiffSpanAnim>,
+    pub hover: HoverTransition,
     pub prev_top1: String,
     pub prev_preedit: String,
     pub prev_preedit_len: usize,
+    pub prev_caret_target: Option<f32>,
     pub prev_cursor_index: Option<usize>,
     pub prev_page_index: Option<i32>,
+    /// 二维矩阵单高亮胶囊 2D 速度守恒弹簧（轻微欠阻尼）
+    pub matrix_pill: RectSpring2D,
+    /// 二维矩阵面板展开/收起进度（0.0 = 收起，1.0 = 展开）
+    pub matrix_expand: Tween,
+    /// 二维矩阵面板尺寸过渡（严格临界阻尼弹簧）
+    pub matrix_panel_w: Spring,
+    pub matrix_panel_h: Spring,
+    /// 二维矩阵水平视口横移轻滑（±8px）
+    pub matrix_viewport_slide_x: Tween,
+    /// 二维矩阵单列纵向滚动轻滑（列下标 + ±7px 垂直偏移）
+    pub matrix_col_scroll_slide: Option<(usize, Tween)>,
+    pub prev_matrix_vis_col_start: Option<usize>,
+    pub prev_matrix_col_scrolls: Vec<(usize, usize)>,
+    /// 当前是否处于二维矩阵模式（用于区分单行/矩阵退场与折回过渡）
+    pub matrix_mode: bool,
 }
 
 impl Default for MotionState {
@@ -379,8 +719,10 @@ impl Default for MotionState {
             phase: VisibilityPhase::Hidden,
             entrance: Tween::constant(0.0),
             exit_y: Tween::constant(0.0),
+            last_exit_reason: ExitReason::Cancel,
             panel_w: Spring::constant(0.0),
             panel_h: Spring::constant(0.0),
+            last_panel_expand_ms: 0,
             pill_x: Spring::constant(0.0),
             pill_y: Spring::constant(0.0),
             pill_w: Spring::constant(0.0),
@@ -388,14 +730,27 @@ impl Default for MotionState {
             pill_visible: false,
             caret_x: Spring::constant(0.0),
             caret_visible: false,
+            caret_pulse: Tween::constant(0.0),
+            preedit_scroll_x: Spring::constant(0.0),
             page_slide_x: Tween::constant(0.0),
             page_alpha: Tween::constant(1.0),
             diff_anim: None,
+            hover: HoverTransition::default(),
             prev_top1: String::new(),
             prev_preedit: String::new(),
             prev_preedit_len: 0,
+            prev_caret_target: None,
             prev_cursor_index: None,
             prev_page_index: None,
+            matrix_pill: RectSpring2D::hidden(),
+            matrix_expand: Tween::constant(0.0),
+            matrix_panel_w: Spring::constant(0.0),
+            matrix_panel_h: Spring::constant(0.0),
+            matrix_viewport_slide_x: Tween::constant(0.0),
+            matrix_col_scroll_slide: None,
+            prev_matrix_vis_col_start: None,
+            prev_matrix_col_scrolls: Vec::new(),
+            matrix_mode: false,
         }
     }
 }
@@ -428,20 +783,35 @@ impl MotionState {
         self.phase = VisibilityPhase::Hidden;
         self.entrance.snap(0.0);
         self.exit_y.snap(0.0);
+        self.last_exit_reason = ExitReason::Cancel;
+        self.last_panel_expand_ms = 0;
         self.pill_visible = false;
         self.caret_visible = false;
+        self.caret_pulse.snap(0.0);
+        self.preedit_scroll_x.snap(0.0, 0);
         self.page_slide_x.snap(0.0);
         self.page_alpha.snap(1.0);
         self.diff_anim = None;
+        self.hover.clear();
         self.prev_top1.clear();
         self.prev_preedit.clear();
         self.prev_preedit_len = 0;
+        self.prev_caret_target = None;
         self.prev_cursor_index = None;
         self.prev_page_index = None;
+        self.matrix_pill.hide();
+        self.matrix_expand.snap(0.0);
+        self.matrix_panel_w.snap(0.0, 0);
+        self.matrix_panel_h.snap(0.0, 0);
+        self.matrix_viewport_slide_x.snap(0.0);
+        self.matrix_col_scroll_slide = None;
+        self.prev_matrix_vis_col_start = None;
+        self.prev_matrix_col_scrolls.clear();
+        self.matrix_mode = false;
     }
 
-    /// 启动与唤起呼应的极短微弱淡出（75ms ease-in + 3.5px 轻沉），随时可被新按键 0ms 打断。
-    pub fn begin_exit(&mut self, now_ms: u64, reduced_motion: bool) {
+    /// 启动极短语义化淡出（Cancel: 75ms 下沉 +3.5px；Commit: 65ms 轻上浮 -2.0px），随时可被新按键打断。
+    pub fn begin_exit(&mut self, now_ms: u64, reduced_motion: bool, reason: ExitReason) {
         if reduced_motion || self.phase == VisibilityPhase::Hidden {
             self.hide_immediate();
             return;
@@ -462,26 +832,47 @@ impl MotionState {
         self.pill_w.advance(now_ms);
         self.pill_h.advance(now_ms);
         self.caret_x.advance(now_ms);
-        // 冻结尺寸与胶囊位置，仅做极短透明淡出与微沉
+        self.preedit_scroll_x.advance(now_ms);
+        // 冻结尺寸、胶囊与滚动位置，仅做极短透明淡出与语义位移
         let pw = self.panel_w.value(now_ms);
         let ph = self.panel_h.value(now_ms);
         self.panel_w.snap(pw, now_ms);
         self.panel_h.snap(ph, now_ms);
         let cx = self.caret_x.value(now_ms);
         self.caret_x.snap(cx, now_ms);
+        let sx = self.preedit_scroll_x.value(now_ms);
+        self.preedit_scroll_x.snap(sx, now_ms);
+        self.caret_pulse.snap(0.0);
         self.page_slide_x.snap(0.0);
         self.page_alpha.snap(1.0);
+        self.hover.clear();
+
+        let (dur_ms, dy_delta) = match reason {
+            ExitReason::Cancel => (EXIT_MS, 3.5),
+            ExitReason::Commit => (COMMIT_EXIT_MS, -2.0),
+        };
+        self.last_exit_reason = reason;
         self.phase = VisibilityPhase::Exiting;
         self.entrance
-            .start(cur_alpha, 0.0, now_ms, EXIT_MS, Easing::EaseInQuad);
+            .start(cur_alpha, 0.0, now_ms, dur_ms, Easing::EaseInQuad);
         self.exit_y
-            .start(cur_y, cur_y + 3.5, now_ms, EXIT_MS, Easing::EaseInQuad);
+            .start(cur_y, cur_y + dy_delta, now_ms, dur_ms, Easing::EaseInQuad);
         self.diff_anim = None;
         self.prev_top1.clear();
         self.prev_preedit.clear();
         self.prev_preedit_len = 0;
+        self.prev_caret_target = None;
         self.prev_cursor_index = None;
         self.prev_page_index = None;
+        self.matrix_pill.hide();
+        self.matrix_expand.snap(0.0);
+        self.matrix_panel_w.snap(0.0, now_ms);
+        self.matrix_panel_h.snap(0.0, now_ms);
+        self.matrix_viewport_slide_x.snap(0.0);
+        self.matrix_col_scroll_slide = None;
+        self.prev_matrix_vis_col_start = None;
+        self.prev_matrix_col_scrolls.clear();
+        self.matrix_mode = false;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -491,6 +882,7 @@ impl MotionState {
         target_h: f32,
         target_pill: Option<(f32, f32, f32, f32)>,
         target_caret_x: Option<f32>,
+        target_preedit_scroll_x: f32,
         cursor_index: Option<usize>,
         page_index: Option<i32>,
         preedit: &str,
@@ -499,13 +891,62 @@ impl MotionState {
         reduced_motion: bool,
     ) {
         let prev_phase = self.phase;
+        let prev_was_matrix = self.matrix_mode && prev_phase == VisibilityPhase::Visible;
         let preedit_len = preedit.chars().count();
         self.phase = VisibilityPhase::Visible;
+        self.matrix_mode = false;
 
-        if prev_phase != VisibilityPhase::Visible {
-            // 首次呼出或打断极速退场：尺寸、胶囊与光标直接落位，首帧即达 35% 透明度（不交白卷）
+        if prev_was_matrix {
+            // 从二维矩阵平滑折回单行候选框：承接矩阵实时尺寸弹簧收缩，保持不透明不闪烁
+            let from_w = self.matrix_panel_w.value(now_ms).max(48.0);
+            let from_h = self.matrix_panel_h.value(now_ms).max(32.0);
+            self.panel_w.snap(from_w, now_ms);
+            self.panel_h.snap(from_h, now_ms);
+            self.panel_w
+                .retarget(target_w, now_ms, MATRIX_RETURN_OMEGA, reduced_motion);
+            self.panel_h
+                .retarget(target_h, now_ms, MATRIX_RETURN_OMEGA, reduced_motion);
+            self.entrance.snap(1.0);
+            self.exit_y.snap(0.0);
+            self.page_slide_x.snap(0.0);
+            self.page_alpha.snap(1.0);
+            self.diff_anim = None;
+            self.hover.clear();
+            self.matrix_pill.hide();
+            self.matrix_expand.snap(0.0);
+            self.matrix_viewport_slide_x.snap(0.0);
+            self.matrix_col_scroll_slide = None;
+            self.prev_matrix_vis_col_start = None;
+            self.prev_matrix_col_scrolls.clear();
+
+            if let Some((px, py, pw, ph)) = target_pill {
+                self.pill_x.snap(px, now_ms);
+                self.pill_y.snap(py, now_ms);
+                self.pill_w.snap(pw, now_ms);
+                self.pill_h.snap(ph, now_ms);
+                self.pill_visible = true;
+            } else {
+                self.pill_visible = false;
+            }
+            if let Some(cx) = target_caret_x {
+                self.caret_x
+                    .retarget(cx, now_ms, CARET_SPRING_OMEGA, reduced_motion);
+                self.caret_visible = true;
+            } else {
+                self.caret_visible = false;
+            }
+            self.preedit_scroll_x.retarget(
+                target_preedit_scroll_x,
+                now_ms,
+                PREEDIT_SCROLL_OMEGA,
+                reduced_motion,
+            );
+            self.caret_pulse.snap(0.0);
+        } else if prev_phase != VisibilityPhase::Visible {
+            // 首次呼出或打断极速退场：尺寸、胶囊、横滚与光标直接落位，首帧即达 35% 透明度
             self.panel_w.snap(target_w, now_ms);
             self.panel_h.snap(target_h, now_ms);
+            self.last_panel_expand_ms = now_ms;
             if let Some((px, py, pw, ph)) = target_pill {
                 self.pill_x.snap(px, now_ms);
                 self.pill_y.snap(py, now_ms);
@@ -521,11 +962,14 @@ impl MotionState {
             } else {
                 self.caret_visible = false;
             }
+            self.preedit_scroll_x.snap(target_preedit_scroll_x, now_ms);
             self.page_slide_x.snap(0.0);
             self.page_alpha.snap(1.0);
             self.exit_y.snap(0.0);
+            self.hover.clear();
             if reduced_motion {
                 self.entrance.snap(1.0);
+                self.caret_pulse.snap(0.0);
             } else {
                 let start_alpha = if prev_phase == VisibilityPhase::Exiting {
                     self.entrance.value(now_ms).max(ENTRANCE_INITIAL_ALPHA)
@@ -534,14 +978,36 @@ impl MotionState {
                 };
                 self.entrance
                     .start(start_alpha, 1.0, now_ms, ENTRANCE_MS, Easing::FluentDecel);
+                if target_caret_x.is_some() {
+                    self.caret_pulse
+                        .start(1.0, 0.0, now_ms, CARET_PULSE_MS, Easing::EaseOutQuad);
+                } else {
+                    self.caret_pulse.snap(0.0);
+                }
             }
             self.diff_anim = None;
         } else {
-            // 持续显示期间：速度守恒临界阻尼弹簧平滑形变
-            self.panel_w
-                .retarget(target_w, now_ms, PANEL_SPRING_OMEGA, reduced_motion);
-            self.panel_h
-                .retarget(target_h, now_ms, PANEL_SPRING_OMEGA, reduced_motion);
+            // 持续显示期间：面板外框严格临界阻尼 + 非对称刚度与高速连打微小收缩防抖
+            let cur_w = self.panel_w.value(now_ms);
+            let cur_h = self.panel_h.value(now_ms);
+            let w_omega = if target_w > cur_w + 0.5 {
+                self.last_panel_expand_ms = now_ms;
+                PANEL_EXPAND_OMEGA
+            } else if preedit_len > self.prev_preedit_len
+                && now_ms.saturating_sub(self.last_panel_expand_ms) <= PANEL_SHRINK_HOLD_MS
+                && (cur_w - target_w) <= PANEL_MICRO_SHRINK_PX
+            {
+                PANEL_MICRO_SHRINK_OMEGA
+            } else {
+                PANEL_SHRINK_OMEGA
+            };
+            let h_omega = if target_h > cur_h + 0.5 {
+                PANEL_EXPAND_OMEGA
+            } else {
+                PANEL_SHRINK_OMEGA
+            };
+            self.panel_w.retarget(target_w, now_ms, w_omega, reduced_motion);
+            self.panel_h.retarget(target_h, now_ms, h_omega, reduced_motion);
 
             // 检测同句翻页（预编辑不变且页码发生变化），触发极轻 ±4px 方向滑入
             let page_dir: f32 = if !reduced_motion
@@ -555,8 +1021,13 @@ impl MotionState {
             };
 
             if page_dir != 0.0 {
-                self.page_slide_x
-                    .start(4.0 * page_dir, 0.0, now_ms, PAGE_GLIDE_MS, Easing::FluentDecel);
+                self.page_slide_x.start(
+                    4.0 * page_dir,
+                    0.0,
+                    now_ms,
+                    PAGE_GLIDE_MS,
+                    Easing::FluentDecel,
+                );
                 self.page_alpha
                     .start(0.65, 1.0, now_ms, PAGE_GLIDE_MS, Easing::FluentDecel);
             } else if preedit != self.prev_preedit {
@@ -572,22 +1043,31 @@ impl MotionState {
                     self.pill_w.snap(pw, now_ms);
                     self.pill_h.snap(ph, now_ms);
                 } else {
-                    // 选词切换用舒展弹簧，连打仅词长变化用更紧致的阻尼防止拖尾
-                    let pill_omega = if cursor_index != self.prev_cursor_index {
-                        PILL_SWITCH_OMEGA
+                    // 选词切换启用轻微欠阻尼提供 ~1–2px 弹性余韵；连打词长变化保持严格临界阻尼
+                    let (pill_omega, pill_zeta) = if cursor_index != self.prev_cursor_index {
+                        (PILL_SWITCH_OMEGA, PILL_SWITCH_ZETA)
                     } else {
-                        PILL_TYPING_OMEGA
+                        (PILL_TYPING_OMEGA, 1.0)
                     };
-                    self.pill_x.retarget(px, now_ms, pill_omega, false);
-                    self.pill_y.retarget(py, now_ms, pill_omega, false);
-                    self.pill_w.retarget(pw, now_ms, pill_omega, false);
-                    self.pill_h.retarget(ph, now_ms, pill_omega, false);
+                    self.pill_x
+                        .retarget_with_damping(px, now_ms, pill_omega, pill_zeta, false);
+                    self.pill_y
+                        .retarget_with_damping(py, now_ms, pill_omega, pill_zeta, false);
+                    self.pill_w
+                        .retarget_with_damping(pw, now_ms, pill_omega, pill_zeta, false);
+                    self.pill_h
+                        .retarget_with_damping(ph, now_ms, pill_omega, pill_zeta, false);
                 }
                 self.pill_visible = true;
             } else {
                 self.pill_visible = false;
             }
 
+            let caret_moved = match (target_caret_x, self.prev_caret_target) {
+                (Some(a), Some(b)) => (a - b).abs() > 0.5,
+                (Some(_), None) => true,
+                _ => false,
+            };
             if let Some(cx) = target_caret_x {
                 if !self.caret_visible || reduced_motion {
                     self.caret_x.snap(cx, now_ms);
@@ -595,32 +1075,68 @@ impl MotionState {
                     self.caret_x.retarget(cx, now_ms, CARET_SPRING_OMEGA, false);
                 }
                 self.caret_visible = true;
+                if !reduced_motion && (preedit != self.prev_preedit || caret_moved) {
+                    self.caret_pulse
+                        .start(1.0, 0.0, now_ms, CARET_PULSE_MS, Easing::EaseOutQuad);
+                }
             } else {
                 self.caret_visible = false;
+                self.caret_pulse.snap(0.0);
             }
 
-            // Tab 整句轮换或原地候选取词替换：仅当预编辑音节长度一致、未翻页且候选 #0 变化时触发
+            self.preedit_scroll_x.retarget(
+                target_preedit_scroll_x,
+                now_ms,
+                PREEDIT_SCROLL_OMEGA,
+                reduced_motion,
+            );
+
+            // 差异字柔光：
+            // 1) 同长原地替换（Tab 整句轮换等）：3.5px 轻浮 + 280ms 柔光
+            // 2) 追加打字引发前文自动纠错：1.2px 极轻上浮 + 240ms 克制柔光（仅作用于旧前缀改写字）
             if !reduced_motion
                 && page_dir == 0.0
                 && let Some(curr) = top1_text
                 && !self.prev_top1.is_empty()
-                && preedit_len == self.prev_preedit_len
                 && curr != self.prev_top1
             {
-                if let Some((start_byte, end_byte)) = compute_utf8_diff_span(&self.prev_top1, curr) {
-                    self.diff_anim = Some(DiffSpanAnim {
-                        start_byte,
-                        end_byte,
-                        start_ms: now_ms,
-                        lift_duration_ms: DIFF_LIFT_MS,
-                        glow_duration_ms: DIFF_GLOW_MS,
-                    });
+                if preedit_len == self.prev_preedit_len {
+                    if let Some((start_byte, end_byte)) =
+                        compute_utf8_diff_span(&self.prev_top1, curr)
+                    {
+                        self.diff_anim = Some(DiffSpanAnim {
+                            start_byte,
+                            end_byte,
+                            start_ms: now_ms,
+                            lift_duration_ms: DIFF_LIFT_MS,
+                            glow_duration_ms: DIFF_GLOW_MS,
+                            lift_px: 3.5,
+                            glow_peak_mul: 1.0,
+                        });
+                    }
+                } else if preedit_len > self.prev_preedit_len {
+                    if let Some((start_byte, end_byte)) =
+                        compute_prefix_revision_span(&self.prev_top1, curr)
+                    {
+                        self.diff_anim = Some(DiffSpanAnim {
+                            start_byte,
+                            end_byte,
+                            start_ms: now_ms,
+                            lift_duration_ms: PREFIX_DIFF_LIFT_MS,
+                            glow_duration_ms: PREFIX_DIFF_GLOW_MS,
+                            lift_px: 1.2,
+                            glow_peak_mul: 0.78,
+                        });
+                    }
+                } else {
+                    self.diff_anim = None;
                 }
-            } else if preedit_len != self.prev_preedit_len || page_dir != 0.0 {
+            } else if preedit_len < self.prev_preedit_len || page_dir != 0.0 {
                 self.diff_anim = None;
             }
         }
 
+        self.prev_caret_target = target_caret_x;
         self.prev_cursor_index = cursor_index;
         self.prev_page_index = page_index;
         self.prev_preedit.clear();
@@ -632,23 +1148,336 @@ impl MotionState {
         }
     }
 
+    /// 二维矩阵展开/更新：
+    /// - 面板尺寸采用严格临界阻尼弹簧（零过冲），从单行进入时承接单行实时尺寸展开；
+    /// - 高亮胶囊 `(x, y, w, h)` 采用速度守恒轻微欠阻尼弹簧，连按方向键零顿挫且带细腻弹性余韵；
+    /// - 自动检测超长句水平视口横移与单列纵向滚动，附加轻量方向滑入；
+    /// - `reduced_motion == true`：所有量 0ms 瞬切。
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_matrix_updated(
+        &mut self,
+        target_w: f32,
+        target_h: f32,
+        target_pill: Option<(f32, f32, f32, f32)>,
+        target_caret_x: Option<f32>,
+        target_preedit_scroll_x: f32,
+        vis_col_start: usize,
+        col_scrolls: &[(usize, usize)],
+        now_ms: u64,
+        reduced_motion: bool,
+    ) {
+        let prev_phase = self.phase;
+        let was_matrix = self.matrix_mode && prev_phase == VisibilityPhase::Visible;
+        self.phase = VisibilityPhase::Visible;
+        self.matrix_mode = true;
+
+        if !was_matrix {
+            let from_single_line = prev_phase == VisibilityPhase::Visible;
+            let start_w = if from_single_line {
+                self.panel_w.value(now_ms).max(48.0)
+            } else {
+                target_w
+            };
+            let start_h = if from_single_line {
+                self.panel_h.value(now_ms).max(32.0)
+            } else {
+                target_h
+            };
+
+            self.matrix_panel_w.snap(start_w, now_ms);
+            self.matrix_panel_h.snap(start_h, now_ms);
+            if reduced_motion {
+                self.matrix_panel_w.snap(target_w, now_ms);
+                self.matrix_panel_h.snap(target_h, now_ms);
+                self.matrix_expand.snap(1.0);
+                self.entrance.snap(1.0);
+            } else {
+                if from_single_line {
+                    self.matrix_panel_w.retarget(
+                        target_w,
+                        now_ms,
+                        MATRIX_PANEL_EXPAND_OMEGA,
+                        false,
+                    );
+                    self.matrix_panel_h.retarget(
+                        target_h,
+                        now_ms,
+                        MATRIX_PANEL_EXPAND_OMEGA,
+                        false,
+                    );
+                }
+                let start_expand = if prev_phase == VisibilityPhase::Exiting {
+                    self.entrance.value(now_ms).max(ENTRANCE_INITIAL_ALPHA)
+                } else {
+                    ENTRANCE_INITIAL_ALPHA
+                };
+                self.matrix_expand.start(
+                    start_expand,
+                    1.0,
+                    now_ms,
+                    MATRIX_EXPAND_MS,
+                    Easing::FluentDecel,
+                );
+                let start_alpha = if from_single_line { 1.0 } else { start_expand };
+                self.entrance.start(
+                    start_alpha,
+                    1.0,
+                    now_ms,
+                    MATRIX_EXPAND_MS,
+                    Easing::FluentDecel,
+                );
+            }
+            self.panel_w.snap(target_w, now_ms);
+            self.panel_h.snap(target_h, now_ms);
+            self.exit_y.snap(0.0);
+            self.page_slide_x.snap(0.0);
+            self.page_alpha.snap(1.0);
+            self.diff_anim = None;
+            self.hover.clear();
+            self.matrix_viewport_slide_x.snap(0.0);
+            self.matrix_col_scroll_slide = None;
+            if let Some(rect) = target_pill {
+                self.matrix_pill.snap(rect, now_ms);
+            } else {
+                self.matrix_pill.hide();
+            }
+            if let Some(cx) = target_caret_x {
+                self.caret_x.snap(cx, now_ms);
+                self.caret_visible = true;
+            } else {
+                self.caret_visible = false;
+            }
+            self.preedit_scroll_x.snap(target_preedit_scroll_x, now_ms);
+            self.caret_pulse.snap(0.0);
+        } else {
+            // 持续矩阵态：面板尺寸与胶囊全走速度守恒弹簧
+            self.matrix_panel_w.retarget(
+                target_w,
+                now_ms,
+                MATRIX_PANEL_RESIZE_OMEGA,
+                reduced_motion,
+            );
+            self.matrix_panel_h.retarget(
+                target_h,
+                now_ms,
+                MATRIX_PANEL_RESIZE_OMEGA,
+                reduced_motion,
+            );
+            if reduced_motion {
+                self.matrix_expand.snap(1.0);
+                self.entrance.snap(1.0);
+            }
+            self.panel_w.snap(target_w, now_ms);
+            self.panel_h.snap(target_h, now_ms);
+
+            if let Some(rect) = target_pill {
+                self.matrix_pill.retarget(
+                    rect,
+                    now_ms,
+                    MATRIX_PILL_OMEGA,
+                    MATRIX_PILL_ZETA,
+                    reduced_motion,
+                );
+            } else {
+                self.matrix_pill.hide();
+            }
+
+            // 检测超长句水平视口横移（±8px 轻滑）
+            if !reduced_motion
+                && let Some(prev_vis) = self.prev_matrix_vis_col_start
+                && prev_vis != vis_col_start
+            {
+                let dir = if vis_col_start > prev_vis { 1.0 } else { -1.0 };
+                self.matrix_viewport_slide_x.start(
+                    8.0 * dir,
+                    0.0,
+                    now_ms,
+                    MATRIX_VIEWPORT_SLIDE_MS,
+                    Easing::FluentDecel,
+                );
+            } else if reduced_motion {
+                self.matrix_viewport_slide_x.snap(0.0);
+            }
+
+            // 检测单列纵向滚动（±7px 轻滑）
+            if reduced_motion {
+                self.matrix_col_scroll_slide = None;
+            } else {
+                for &(col_idx, new_off) in col_scrolls {
+                    if let Some(&(_, old_off)) = self
+                        .prev_matrix_col_scrolls
+                        .iter()
+                        .find(|&&(c, _)| c == col_idx)
+                        && old_off != new_off
+                    {
+                        let dir = if new_off > old_off { 1.0 } else { -1.0 };
+                        let mut tw = Tween::constant(0.0);
+                        tw.start(
+                            7.0 * dir,
+                            0.0,
+                            now_ms,
+                            MATRIX_COL_SCROLL_MS,
+                            Easing::FluentDecel,
+                        );
+                        self.matrix_col_scroll_slide = Some((col_idx, tw));
+                        break;
+                    }
+                }
+            }
+
+            let caret_moved = match (target_caret_x, self.prev_caret_target) {
+                (Some(a), Some(b)) => (a - b).abs() > 0.5,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if let Some(cx) = target_caret_x {
+                if !self.caret_visible || reduced_motion {
+                    self.caret_x.snap(cx, now_ms);
+                } else {
+                    self.caret_x.retarget(cx, now_ms, CARET_SPRING_OMEGA, false);
+                }
+                self.caret_visible = true;
+                if !reduced_motion && caret_moved {
+                    self.caret_pulse
+                        .start(1.0, 0.0, now_ms, CARET_PULSE_MS, Easing::EaseOutQuad);
+                }
+            } else {
+                self.caret_visible = false;
+                self.caret_pulse.snap(0.0);
+            }
+
+            self.preedit_scroll_x.retarget(
+                target_preedit_scroll_x,
+                now_ms,
+                PREEDIT_SCROLL_OMEGA,
+                reduced_motion,
+            );
+        }
+
+        self.prev_caret_target = target_caret_x;
+        self.prev_matrix_vis_col_start = Some(vis_col_start);
+        self.prev_matrix_col_scrolls.clear();
+        self.prev_matrix_col_scrolls.extend_from_slice(col_scrolls);
+    }
+
+    /// 启动二维矩阵语义化收起过渡（Cancel: 90ms 下沉；Commit: 65ms 轻上浮）。
+    pub fn begin_matrix_exit(&mut self, now_ms: u64, reduced_motion: bool, reason: ExitReason) {
+        if reduced_motion || self.phase == VisibilityPhase::Hidden {
+            self.hide_immediate();
+            return;
+        }
+        if self.phase == VisibilityPhase::Exiting {
+            return;
+        }
+        let cur_alpha = self.entrance.value(now_ms).clamp(0.0, 1.0);
+        if cur_alpha <= 0.02 {
+            self.hide_immediate();
+            return;
+        }
+        let cur_y = self.entrance_offset_y(now_ms);
+        let cw = self.matrix_panel_w.value(now_ms);
+        let ch = self.matrix_panel_h.value(now_ms);
+        self.matrix_panel_w.snap(cw, now_ms);
+        self.matrix_panel_h.snap(ch, now_ms);
+        self.matrix_pill.freeze(now_ms);
+        self.hover.clear();
+        self.caret_pulse.snap(0.0);
+        self.matrix_viewport_slide_x.snap(0.0);
+        self.matrix_col_scroll_slide = None;
+
+        let (dur_ms, dy_delta) = match reason {
+            ExitReason::Cancel => (MATRIX_COLLAPSE_MS, 4.0),
+            ExitReason::Commit => (COMMIT_EXIT_MS, -2.0),
+        };
+        self.last_exit_reason = reason;
+        self.phase = VisibilityPhase::Exiting;
+        self.entrance
+            .start(cur_alpha, 0.0, now_ms, dur_ms, Easing::EaseInQuad);
+        self.matrix_expand
+            .start(cur_alpha, 0.0, now_ms, dur_ms, Easing::EaseInQuad);
+        self.exit_y
+            .start(cur_y, cur_y + dy_delta, now_ms, dur_ms, Easing::EaseInQuad);
+    }
+
+    pub fn matrix_pill_rect(&self, now_ms: u64) -> Option<(f32, f32, f32, f32)> {
+        self.matrix_pill.value(now_ms)
+    }
+
+    pub fn matrix_panel_size(&self, now_ms: u64) -> (f32, f32) {
+        (
+            self.matrix_panel_w.value(now_ms),
+            self.matrix_panel_h.value(now_ms),
+        )
+    }
+
+    pub fn matrix_col_scroll_offset_y(&self, col_idx: usize, now_ms: u64) -> f32 {
+        match self.matrix_col_scroll_slide {
+            Some((idx, tw)) if idx == col_idx => tw.value(now_ms),
+            _ => 0.0,
+        }
+    }
+
+    /// 焦点胶囊左侧 3px 主色竖条在高速横移时的微压缩比例（静止时恒为 1.0）。
+    pub fn pill_accent_height_scale(&self, now_ms: u64) -> f32 {
+        if !self.pill_visible || self.phase != VisibilityPhase::Visible {
+            return 1.0;
+        }
+        let vx = self.pill_x.velocity(now_ms).abs();
+        1.0 - (vx / 1800.0).clamp(0.0, 0.18)
+    }
+
+    pub fn caret_pulse_intensity(&self, now_ms: u64) -> f32 {
+        if !self.caret_visible || self.phase != VisibilityPhase::Visible {
+            return 0.0;
+        }
+        self.caret_pulse.value(now_ms).clamp(0.0, 1.0)
+    }
+
+    pub fn hover_overlays(&self, now_ms: u64) -> [Option<HoverRectOverlay>; 2] {
+        if !self.is_interactive() {
+            return [None, None];
+        }
+        self.hover.overlays(now_ms)
+    }
+
     pub fn needs_next_frame(&self, now_ms: u64) -> bool {
         match self.phase {
             VisibilityPhase::Hidden => false,
             VisibilityPhase::Exiting => self.is_drawable(now_ms),
             VisibilityPhase::Visible => {
-                self.entrance.is_active(now_ms)
-                    || self.panel_w.is_active(now_ms)
-                    || self.panel_h.is_active(now_ms)
-                    || (self.pill_visible
-                        && (self.pill_x.is_active(now_ms)
-                            || self.pill_y.is_active(now_ms)
-                            || self.pill_w.is_active(now_ms)
-                            || self.pill_h.is_active(now_ms)))
-                    || (self.caret_visible && self.caret_x.is_active(now_ms))
-                    || self.page_slide_x.is_active(now_ms)
-                    || self.page_alpha.is_active(now_ms)
-                    || self.diff_anim.is_some_and(|d| d.is_active(now_ms))
+                if self.matrix_mode {
+                    self.entrance.is_active(now_ms)
+                        || self.matrix_expand.is_active(now_ms)
+                        || self.matrix_panel_w.is_active(now_ms)
+                        || self.matrix_panel_h.is_active(now_ms)
+                        || self.matrix_pill.is_active(now_ms)
+                        || self.matrix_viewport_slide_x.is_active(now_ms)
+                        || self
+                            .matrix_col_scroll_slide
+                            .is_some_and(|(_, tw)| tw.is_active(now_ms))
+                        || self.preedit_scroll_x.is_active(now_ms)
+                        || self.hover.is_active(now_ms)
+                        || (self.caret_visible
+                            && (self.caret_x.is_active(now_ms)
+                                || self.caret_pulse.is_active(now_ms)))
+                } else {
+                    self.entrance.is_active(now_ms)
+                        || self.panel_w.is_active(now_ms)
+                        || self.panel_h.is_active(now_ms)
+                        || (self.pill_visible
+                            && (self.pill_x.is_active(now_ms)
+                                || self.pill_y.is_active(now_ms)
+                                || self.pill_w.is_active(now_ms)
+                                || self.pill_h.is_active(now_ms)))
+                        || (self.caret_visible
+                            && (self.caret_x.is_active(now_ms)
+                                || self.caret_pulse.is_active(now_ms)))
+                        || self.preedit_scroll_x.is_active(now_ms)
+                        || self.hover.is_active(now_ms)
+                        || self.page_slide_x.is_active(now_ms)
+                        || self.page_alpha.is_active(now_ms)
+                        || self.diff_anim.is_some_and(|d| d.is_active(now_ms))
+                }
             }
         }
     }
