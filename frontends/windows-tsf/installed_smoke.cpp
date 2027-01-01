@@ -90,7 +90,7 @@ bool test(ITfThreadMgr* mgr, HWND field) {
     scan |= 0xc0000000;
     if (SUCCEEDED(keys->TestKeyUp(key, scan, &up)) && up)
       keys->KeyUp(key, scan, &up);
-    pump();
+    // TSF 调用同步完成。隐藏测试框在按键之间分派桌面焦点消息会中断组句。
     return !!eaten == expected;
   };
   // 连续提交两次，同时验证第一次提交后光标在新文本末尾。
@@ -105,7 +105,7 @@ bool test(ITfThreadMgr* mgr, HWND field) {
   SetWindowTextW(field, L"");
   for (auto k : std::wstring_view(L"NIHAO1"))
     if (!press(k, true)) return false;
-  for (int i = 0; i < 200 && !fs::exists(data); ++i) pump();
+  for (int i = 0; i < 200 && !fs::exists(data); ++i) Sleep(5);
   if (!fs::exists(data)) return false;
   // 退格后的原文应直接上屏。英文放行字母，空缓冲单按再切回中文。
   SetWindowTextW(field, L"");
@@ -119,18 +119,24 @@ bool test(ITfThreadMgr* mgr, HWND field) {
     return false;
   GetWindowTextW(field, value, 16);
   if (std::wstring_view(value) != L"nihao你") return false;
-  // 同一串拼音在不同光标前文下应有不同的首选。只用固定样例。
-  auto contextCase = [&](const wchar_t* prefix, const wchar_t* expected) {
-    SetWindowTextW(field, prefix);
-    SendMessageW(field, EM_SETSEL, wcslen(prefix), wcslen(prefix));
+  // 输入框已有文本不应左右同一拼音的候选排序，也不能被替换。
+  auto composeAfter = [&](const std::wstring& prefix, std::wstring& suffix) {
+    SetWindowTextW(field, prefix.c_str());
+    SendMessageW(field, EM_SETSEL, prefix.size(), prefix.size());
     for (auto k : std::wstring_view(L"GAI'XIA "))
       if (!press(k == L'\'' ? VK_OEM_7 : k, true)) return false;
     GetWindowTextW(field, value, 16);
-    return std::wstring_view(value) == expected;
+    std::wstring result(value);
+    if (result.compare(0, prefix.size(), prefix) != 0) return false;
+    suffix = result.substr(prefix.size());
+    return !suffix.empty();
   };
-  if (!contextCase(L"你帮我", L"你帮我改下") ||
-      !contextCase(L"项羽兵败", L"项羽兵败垓下")) {
-    std::fputs("Context ranking mismatch.\n", stderr);
+  std::wstring plain, help, history;
+  if (!composeAfter(L"", plain) || !composeAfter(L"你帮我", help) ||
+      !composeAfter(L"项羽兵败", history))
+    return false;
+  if (plain != help || plain != history) {
+    std::fputs("Unexpected surrounding-text dependency.\n", stderr);
     return false;
   }
   SetWindowTextW(field, L"");

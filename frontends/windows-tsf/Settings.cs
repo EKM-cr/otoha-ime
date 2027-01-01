@@ -22,7 +22,7 @@ class Settings : Form
         public string scheme = "full_pinyin", theme = "light";
         public int page_size = 5, scale = 100, width = 800, font_size = 0, brace = 0, fuzzy = 0;
         public bool learn_words = false, remember_apps = false;
-        public bool traditional = false, compact = false, comma_paging = false, typo = false, no_context = false,
+        public bool traditional = false, compact = false, comma_paging = false, typo = false,
                     no_windows = false, no_tools = false, ascii_punct = false, no_underline = false;
         public List<Phrase> phrases = new List<Phrase>();
     }
@@ -161,8 +161,7 @@ class Settings : Form
         Toggle(input, "全拼长句分窗", 316, 127, !a.no_windows, (o, v) => o.no_windows = !v);
         Toggle(input, "默认使用英文标点", 25, 163, a.ascii_punct, (o, v) => o.ascii_punct = v);
         Toggle(input, "逗号和句号翻页", 316, 163, a.comma_paging, (o, v) => o.comma_paging = v);
-        Toggle(input, "用光标前文辅助消歧", 25, 199, !a.no_context, (o, v) => o.no_context = !v);
-        Toggle(input, "启用 = 和 u+ 工具入口", 316, 199, !a.no_tools, (o, v) => o.no_tools = !v);
+        Toggle(input, "启用 = 和 u+ 工具入口", 25, 199, !a.no_tools, (o, v) => o.no_tools = !v);
         LabelAt(input, "模糊音", 25, 241, 225, 24);
         string[] sounds = { "z / zh",   "c / ch",   "s / sh",   "l / n",      "f / h",     "r / l",
                             "an / ang", "en / eng", "in / ing", "ian / iang", "uan / uang" };

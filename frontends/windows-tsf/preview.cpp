@@ -230,28 +230,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
       } else if (otoha::InputMode::shift(msg.wParam)) {
         p.mode.press(msg.lParam, test || !otoha::shortcutDown());
       } else {
-        p.mode.cancel();
         if (!p.mode.english())
           key = test ? otoha::mapKey(msg.wParam, p.engine.composing(), false,
                                      false)
                      : otoha::translateKey(msg.wParam, p.engine.composing());
+        if (p.mode.passSeparator(msg.wParam, key, p.engine.composing(),
+                                 otoha::shortcutDown() || (GetKeyState(VK_SHIFT) & 0x8000)))
+          key = 0;
       }
       if (key) {
         otoha::Result r;
-        otoha::BeforeCursor before;
-        if (p.engine.contextAllowed() && otoha::needsContext(key)) {
-          CHARRANGE selection{};
-          SendMessageW(p.left, EM_EXGETSEL, 0,
-                       reinterpret_cast<LPARAM>(&selection));
-          if (selection.cpMin > 0) {
-            TEXTRANGEW tr{
-                {std::max(0L, selection.cpMin - before.limit), selection.cpMin},
-                before.text};
-            before.length = static_cast<ULONG>(SendMessageW(
-                p.left, EM_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&tr)));
-          }
-        }
-        if (!p.engine.send(key, r, &before)) {
+        if (!p.engine.send(key, r)) {
           p.clear(h);
           if (test) {
             DestroyWindow(h);

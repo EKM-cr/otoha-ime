@@ -16,7 +16,6 @@ pub struct Preferences {
     pub comma_paging: bool,
     pub typo: bool,
     pub fuzzy: u16,
-    pub no_context: bool,
     pub learn_words: bool,
     pub remember_apps: bool,
     pub no_windows: bool,

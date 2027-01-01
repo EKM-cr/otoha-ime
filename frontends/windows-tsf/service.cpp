@@ -111,7 +111,7 @@ bool sensitive(ITfContext* ctx, TfEditCookie cookie, ITfRange* range,
   return reject;
 }
 
-// 仅在输入范围检查通过后读取选区起点之前的短上文，不读取选中内容。
+// 只检查选区属性和插入点坐标，不读取宿主正文。
 // 推理在两次编辑锁之间完成。
 class Edit final : public ITfEditSession, public Counted {
  public:
@@ -131,8 +131,7 @@ class Edit final : public ITfEditSession, public Counted {
     return once_.run([&] { return apply(cookie); });
   }
   void finish() { once_.finish(); }
-  bool capture = false, located = false;
-  BeforeCursor before;
+  bool located = false;
   RECT rect{};
 
  private:
@@ -167,20 +166,6 @@ class Edit final : public ITfEditSession, public Counted {
       }
       return S_OK;
     }
-    if (capture) {
-      ComPtr<ITfRange> prior;
-      LONG shifted = 0;
-      ULONG count = 0;
-      if (SUCCEEDED(range->Clone(&prior)) && prior &&
-          SUCCEEDED(prior->Collapse(cookie, TF_ANCHOR_START)) &&
-          SUCCEEDED(prior->ShiftStart(cookie, -BeforeCursor::limit, &shifted,
-                                      nullptr)) &&
-          shifted < 0 && !sensitive(ctx_.Get(), cookie, prior.Get(), hwnd) &&
-          SUCCEEDED(prior->GetText(cookie, 0, before.text, BeforeCursor::limit,
-                                   &count)) &&
-          count <= BeforeCursor::limit)
-        before.length = count;
-    }
     BOOL clipped = FALSE;
     if (view) {
       located =
@@ -193,19 +178,16 @@ class Edit final : public ITfEditSession, public Counted {
   std::wstring text_;
 };
 
-bool edit(ITfContext* ctx, TfClientId id, const std::wstring& text, RECT& rect,
-          BeforeCursor* before = nullptr) {
+bool edit(ITfContext* ctx, TfClientId id, const std::wstring& text, RECT& rect) {
   ComPtr<Edit> task;
   task.Attach(new (std::nothrow) Edit(ctx, text));
   if (!task) return false;
-  task->capture = before != nullptr;
   HRESULT result = E_FAIL;
   DWORD flags = TF_ES_SYNC | (text.empty() ? TF_ES_READ : TF_ES_READWRITE);
   HRESULT hr = ctx->RequestEditSession(id, task.Get(), flags, &result);
   task->finish();
   if (FAILED(hr) || result != S_OK) return false;
   if (task->located) rect = task->rect;
-  if (before) *before = task->before;
   return true;
 }
 
@@ -421,12 +403,14 @@ class Service final : public ITfTextInputProcessorEx,
     if (!eat) return E_POINTER;
     // 交还宿主的组合键可能只经过试探回调。
     restoreMode(ctx, w);
-    if (!InputMode::shift(w)) mode_.cancel();
-    *eat = (InputMode::shift(w)
-                ? !shortcutDown()
-                : !mode_.english() && translateKey(w, engine_.composing(),
-                                                   engine_.matrix()) != 0) &&
-           !disabled(ctx);
+    if (InputMode::shift(w)) {
+      *eat = !shortcutDown() && !disabled(ctx);
+      return S_OK;
+    }
+    BYTE code = translateKey(w, engine_.composing(), engine_.matrix());
+    bool pass = mode_.passSeparator(w, code, engine_.composing(),
+                                    shortcutDown() || (GetKeyState(VK_SHIFT) & 0x8000));
+    *eat = !pass && !mode_.english() && code && !disabled(ctx);
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE OnKeyDown(ITfContext* ctx, WPARAM w, LPARAM flags,
@@ -457,12 +441,8 @@ class Service final : public ITfTextInputProcessorEx,
       POINT pt{};
       GetCursorPos(&pt);
       RECT rect = mouse ? anchor_ : RECT{pt.x, pt.y, pt.x, pt.y};
-      BeforeCursor before;
       if (disabled(ctx) || !engine_.start(module, true, wake_) ||
-          !engine_.ready(2000) ||
-          !edit(ctx, id_, {}, rect,
-                engine_.contextAllowed() && needsContext(code) ? &before
-                                                               : nullptr)) {
+          !engine_.ready(2000) || !edit(ctx, id_, {}, rect)) {
         reset();
         return false;
       }
@@ -471,7 +451,7 @@ class Service final : public ITfTextInputProcessorEx,
                     ctx != composingContext_.Get()))
         return false;
       Result out;
-      if (!engine_.send(code, out, &before, &rect)) {
+      if (!engine_.send(code, out, &rect)) {
         reset();
         return false;
       }

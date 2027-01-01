@@ -212,7 +212,7 @@ bool Engine::start(HMODULE module, bool panel, HWND wake) {
   if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size))
     return fail();
   PROCESS_INFORMATION pi{};
-  auto command = L"\"" + exe + (panel ? L"\" --panel" : L"\" --context");
+  auto command = L"\"" + exe + (panel ? L"\" --panel" : L"\" --preview");
   if (click.value)
     command += L" " + std::to_wstring(reinterpret_cast<UINT_PTR>(wake)) + L" " +
                std::to_wstring(reinterpret_cast<UINT_PTR>(click.value));
@@ -269,7 +269,6 @@ void Engine::close() {
   frame_ = 0;
   ++revision_;
   initialized_ = composing_ = matrix_ = false;
-  allowContext_ = false;
   restore_ = false;
   preferences_ = 0;
 }
@@ -315,35 +314,23 @@ bool Engine::ready(DWORD timeout) {
     return fail();
   BYTE flags = 0;
   if (!read(&flags, 1, timeout)) return fail();
-  allowContext_ = (flags & 1) != 0;
   preferences_ = flags;
   restore_ = panel_;
   initialized_ = true;
   return true;
 }
 
-bool Engine::send(BYTE code, Result& reply, const BeforeCursor* context,
-                  const RECT* caret) {
+bool Engine::send(BYTE code, Result& reply, const RECT* caret) {
   reply = {};
   DWORD sent = 0;
   WORD n = 0;
   if (!ready(2000)) return fail();
   // OTS3 固定在按键帧之前传入屏幕坐标，绘制全部由外部进程完成。
-  BYTE request[sizeof(RECT) + 3 + 2 * BeforeCursor::limit]{};
-  DWORD offset = panel_ ? sizeof(RECT) : 0;
+  BYTE request[sizeof(RECT) + 1]{};
+  const DWORD offset = panel_ ? sizeof(RECT) : 0;
   if (panel_ && caret) memcpy(request, caret, sizeof(RECT));
-  BYTE* payload = request + offset;
-  payload[0] = code;
-  DWORD size = 1;
-  if (allowContext_ && context && context->length &&
-      context->length <= BeforeCursor::limit && needsContext(code)) {
-    payload[0] = 0xfe;
-    payload[1] = code;
-    payload[2] = static_cast<BYTE>(context->length);
-    size = 3 + 2 * context->length;
-    memcpy(payload + 3, context->text, size - 3);
-  }
-  size += offset;
+  request[offset] = code;
+  const DWORD size = offset + 1;
   bool written =
       WriteFile(input_, request, size, &sent, nullptr) && sent == size;
   SecureZeroMemory(request, sizeof(request));

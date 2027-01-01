@@ -336,7 +336,7 @@ impl Memory {
                     .retain(|w| w.py != c.learned_pinyin_key || w.text != c.learned_word);
             })
     }
-    pub fn rank(&self, items: &mut [FsmCandidate], end: usize, promote: bool, has_context: bool) {
+    pub fn rank(&self, items: &mut [FsmCandidate], end: usize, promote: bool) {
         if !self.learn || self.index.is_empty() {
             return;
         }
@@ -366,8 +366,7 @@ impl Memory {
             let target = items
                 .iter()
                 .take_while(|c| c.source == "otoha_user")
-                .count()
-                .max(usize::from(has_context));
+                .count();
             if i > target {
                 items[target..=i].rotate_right(1);
             }
@@ -410,7 +409,7 @@ mod tests {
         assert!(!super::super::Preferences::default().remember_apps);
     }
     #[test]
-    fn promote_exact_repeat_and_keep_context() {
+    fn promote_exact_repeat_unless_disabled() {
         let mut book = Book::default();
         let w = Word {
             py: "gong shi".into(),
@@ -424,13 +423,13 @@ mod tests {
             ..Default::default()
         };
         let mut list = vec![sample("公式"), sample("公示")];
-        m.rank(&mut list, 7, true, false);
+        m.rank(&mut list, 7, true);
         assert_eq!(list[0].text, "公式");
         book.choose(w);
         m.index = book.index();
-        m.rank(&mut list, 7, true, true);
+        m.rank(&mut list, 7, false);
         assert_eq!(list[0].text, "公式");
-        m.rank(&mut list, 7, true, false);
+        m.rank(&mut list, 7, true);
         assert_eq!(list[0].text, "公示");
     }
     #[cfg(windows)]
@@ -468,7 +467,7 @@ mod tests {
             );
         }
         let mut list = vec![sample("公示")];
-        c.rank(&mut list, 7, true, false);
+        c.rank(&mut list, 7, true);
         assert!(c.forget(&list[0]));
         assert!(open("TestA.exe").index.is_empty());
         fs::write(&cfg, b"{}")?;

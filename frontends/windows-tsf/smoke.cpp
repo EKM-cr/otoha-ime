@@ -23,6 +23,13 @@ int main() {
   mode.cancel();
   mode.press(1L << 30, true);
   CHECK(!mode.release(VK_RSHIFT, true));
+  CHECK(!mode.passSeparator('3', 0, false, false));
+  CHECK(mode.passSeparator(VK_OEM_PERIOD, '.', false, false));
+  CHECK(!mode.passSeparator(VK_OEM_PERIOD, '.', false, false));
+  CHECK(!mode.passSeparator(VK_NUMPAD2, 0, false, false));
+  CHECK(mode.passSeparator(VK_OEM_1, ':', false, true));
+  CHECK(!mode.passSeparator('1', '1', true, false));
+  CHECK(!mode.passSeparator(VK_OEM_PERIOD, '.', false, false));
   mode.press(0, false);
   CHECK(!mode.release(VK_SHIFT, true));
   mode.press(0, true);
@@ -39,7 +46,6 @@ int main() {
   CHECK(!mapKey(VK_OEM_PLUS,false,false,true));
   Engine engine;
   CHECK(engine.start(nullptr) && engine.ready(15000));
-  CHECK(engine.contextAllowed());
   Result r;
   auto enter = [&](const std::string& keys) {
     for (auto c : keys)
@@ -86,11 +92,6 @@ int main() {
   CHECK(enter("nihao]") && r.commit==L"好");
   CHECK(enter("nihao\xa2\r") && r.commit==L"ni");
   CHECK(enter("nihao\xa0" "a\r") && r.commit==L"niahao");
-  BeforeCursor number;
-  number.text[0]='3';
-  number.length=1;
-  CHECK(engine.send('.',r,&number) && r.commit==L".");
-  CHECK(engine.send(':',r,&number) && r.commit==L":");
   CHECK(enter("nihaop\b\r") && r.commit == L"nihao");
   CHECK(enter("hanyu\x1b") && r.commit.empty() && !engine.composing());
   CHECK(enter("ceshi,") && !r.commit.empty() && r.commit.back() == L'，');

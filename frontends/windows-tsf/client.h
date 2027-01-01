@@ -12,20 +12,6 @@ struct Result {
   std::wstring commit, preedit, candidates;
 };
 
-struct BeforeCursor {
-  static constexpr LONG limit = 64;
-  wchar_t text[limit + 1]{};
-  ULONG length = 0;
-  ~BeforeCursor() { SecureZeroMemory(text, sizeof(text)); }
-};
-
-inline bool needsContext(BYTE code) {
-  return (code >= 'a' && code <= 'z') || code == '\'' || code == VK_BACK ||
-         code == VK_TAB || code == 7 || code == ';' || code == '.' ||
-         code == ':' || code == 0xa2 || code == 0xa3 || code == 0xa6 ||
-         code == 0xa9 || code == 0x90 || code == 0xac;
-}
-
 // 仅翻译当前输入法需要的按键。零表示交回宿主。
 BYTE mapKey(WPARAM key, bool composing, bool shift, bool bypass);
 BYTE translateKey(WPARAM key, bool composing, bool matrix = false);
@@ -39,7 +25,16 @@ class InputMode {
     return key == VK_SHIFT || key == VK_LSHIFT || key == VK_RSHIFT;
   }
   bool english() const { return english_; }
-  void cancel() { pending_ = false; }
+  void cancel() { pending_ = afterDigit_ = false; }
+  // 不查询编辑框。只记上一键是否为直通的数字，保留 3.14 和 12:30 的半角分隔符。
+  bool passSeparator(WPARAM key, BYTE code, bool composing, bool modified) {
+    bool pass = !composing && afterDigit_ && (code == '.' || code == ':');
+    cancel();
+    afterDigit_ = !english_ && !composing && !modified &&
+                  ((key >= '0' && key <= '9') ||
+                   (key >= VK_NUMPAD0 && key <= VK_NUMPAD9));
+    return pass;
+  }
   void press(LPARAM flags, bool allowed) {
     if (!allowed)
       cancel();
@@ -60,6 +55,7 @@ class InputMode {
 
  private:
   bool pending_ = false;
+  bool afterDigit_ = false;
   bool english_ = false;
 };
 
@@ -74,12 +70,10 @@ class Engine {
   // 跨引擎重启仍单调递增，供宿主识别 COM 回调期间失效的点击。
   ULONGLONG revision() const { return revision_; }
   bool ready(DWORD timeout);
-  bool send(BYTE code, Result& reply, const BeforeCursor* context = nullptr,
-            const RECT* caret = nullptr);
+  bool send(BYTE code, Result& reply, const RECT* caret = nullptr);
   void reset() noexcept;
   void close();
   bool composing() const { return composing_; }
-  bool contextAllowed() const { return initialized_ && allowContext_; }
   bool initialized() const { return initialized_; }
   bool matrix() const { return matrix_; }
   bool rememberApps() const { return (preferences_ & 4) != 0; }
@@ -104,7 +98,6 @@ class Engine {
   ULONGLONG revision_ = 0;
   bool initialized_ = false, composing_ = false, panel_ = false,
        matrix_ = false;
-  bool allowContext_ = false;
   bool restore_ = false;
   BYTE preferences_ = 0;
 };

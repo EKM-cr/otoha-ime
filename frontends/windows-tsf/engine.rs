@@ -18,7 +18,7 @@ use std::{
     path::Path,
     time::Instant,
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 mod matrix;
 mod memory;
@@ -57,7 +57,7 @@ impl Engine {
             learning_enabled: false,
             stats_enabled: false,
             auto_app_mode_enabled: false,
-            context_disambiguation_enabled: !prefs.no_context,
+            context_disambiguation_enabled: false,
             input_scheme: if prefs.scheme.is_empty() {
                 "full_pinyin".into()
             } else {
@@ -87,13 +87,7 @@ impl Engine {
         })
     }
 
-    fn compose(
-        &mut self,
-        fsm: &mut SessionFsm,
-        cfg: &FsmConfig,
-        cycle: bool,
-        context: Option<String>,
-    ) {
+    fn compose(&mut self, fsm: &mut SessionFsm, cfg: &FsmConfig, cycle: bool) {
         let (cycle_index, allow_hint) = fsm.prepare_compose_request(cycle, cfg);
         // 明确的等号入口不与普通拼音抢首选，也能直接输入日期等关键词。
         if cfg.tools_calculator
@@ -124,7 +118,7 @@ impl Engine {
             || fsm.is_matrix_active()
             || !fsm.pinned_spans().is_empty();
         let (cut, prefix) = self.windows.select(fsm, cycle || full);
-        let mut req = ComposeRequest {
+        let req = ComposeRequest {
             version: VERSION,
             request: 1,
             session: 1,
@@ -136,20 +130,15 @@ impl Engine {
             cycle_index,
             allow_hint,
             client_config_version: 0,
-            context_before_cursor: context,
+            context_before_cursor: None,
             want_matrix: fsm.want_matrix(),
             pinned_spans: fsm.pinned_spans().iter().map(matrix::pin).collect(),
             app: None,
             trace_context: None,
         };
-        let has_context = req
-            .context_before_cursor
-            .as_ref()
-            .is_some_and(|s| !s.trim().is_empty());
         let mut out = run_compose(
             &req,
             &self.cfg,
-            // 敏感控件在前端直接放行，普通输入仅在内存中消歧。
             false,
             &mut self.pack.model,
             &self.pack.lexicon,
@@ -163,7 +152,6 @@ impl Engine {
             Instant::now(),
             &|| false,
         );
-        req.context_before_cursor.zeroize();
         // 只拼接候选，不改动状态机中的原始输入和用户确认边界。
         if cut != 0 {
             for cand in &mut out.candidates {
@@ -221,7 +209,6 @@ impl Engine {
             &mut candidates,
             fsm.raw().len(),
             !cycle && !fsm.is_matrix_active() && cut == 0 && fsm.pinned_spans().is_empty(),
-            has_context,
         );
         fsm.apply_compose_response(
             out.display_preedit,
@@ -354,34 +341,6 @@ fn frame(s: &SessionFsm, consumed: bool, external: bool) -> Result<Zeroizing<Vec
     Ok(buf)
 }
 
-// 兼容旧前端的单字节按键。扩展帧只带当前请求的上文，按 UTF-16 代码单元限长。
-fn read_context(input: &mut impl Read, code: &mut u8) -> Result<Option<String>> {
-    if *code != 0xfe {
-        return Ok(None);
-    }
-    let mut header = [0; 2];
-    input.read_exact(&mut header)?;
-    *code = header[0];
-    let len = header[1] as usize;
-    ensure!(
-        len <= 64 && (key(*code).is_some() || *code == 0x90),
-        "输入帧无效"
-    );
-    let mut bytes = Zeroizing::new([0u8; 128]);
-    input.read_exact(&mut bytes[..2 * len])?;
-    let mut units = bytes[..2 * len]
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|b| u16::from_le_bytes(*b))
-        .peekable();
-    if units.peek().is_some_and(|c| (0xdc00..=0xdfff).contains(c)) {
-        units.next();
-    }
-    let text: String = char::decode_utf16(units).map_while(Result::ok).collect();
-    Ok((!text.is_empty()).then_some(text))
-}
-
 fn serve(
     mut engine: Engine,
     mut input: impl Read,
@@ -421,18 +380,17 @@ fn serve(
             .scheme_uses_semicolon(&engine.cfg.input_scheme),
         ..Default::default()
     };
-    let use_context = external
-        || std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--context"));
+    let preferences = std::env::args_os().any(|a| a == "--preferences");
     output.write_all(if external {
         b"OTS3"
-    } else if use_context {
+    } else if preferences {
         b"OTS2"
     } else {
         b"OTS1"
     })?;
-    // 仅新客户端请求此字节，旧进程仍可用原有握手。关闭消歧时宿主跳过读取。
-    if std::env::args_os().any(|a| a == "--preferences") {
-        let mut flags = u8::from(!engine.prefs.no_context);
+    // 位 0 保留为零，已加载的旧版 DLL 重启引擎时也不会请求光标前文。
+    if preferences {
+        let mut flags = 0u8;
         if personal {
             flags |= u8::from(engine.prefs.learn_words) << 1;
             flags |= u8::from(engine.prefs.remember_apps) << 2;
@@ -457,15 +415,8 @@ fn serve(
         } else if input.read(&mut code)? == 0 {
             break;
         }
-        let mut context = Zeroizing::new(if use_context {
-            read_context(&mut input, &mut code[0])?
-        } else {
-            None
-        });
-        if engine.prefs.no_context {
-            context.zeroize();
-        }
         let k = code[0];
+        ensure!(k != 0xfe, "不接受扩展文本帧");
         // 单向回执和模式通知不产生候选帧，不能推进鼠标帧号。
         if personal && (0xb0..=0xb2).contains(&k) {
             if k == 0xb0 {
@@ -477,11 +428,6 @@ fn serve(
         }
         if engine.cfg.learning_enabled && !session.is_composing() && k.is_ascii_lowercase() {
             engine.memory.refresh();
-        }
-        if !session.is_composing() && matches!(k, b'.' | b':') {
-            session.last_key_was_digit = context
-                .as_deref()
-                .is_some_and(|s| s.ends_with(|c: char| c.is_ascii_digit()));
         }
         let action = match k {
             // 工具模式的数字键用于输入数值，点击必须直接选中对应候选。
@@ -521,9 +467,9 @@ fn serve(
             && engine.memory.forget(c)
         {
             session.on_forget_succeeded();
-            engine.compose(&mut session, &cfg, false, context.take());
+            engine.compose(&mut session, &cfg, false);
         } else if action.need_compose {
-            engine.compose(&mut session, &cfg, action.is_cycle_or_hint, context.take());
+            engine.compose(&mut session, &cfg, action.is_cycle_or_hint);
         }
         engine
             .memory
@@ -562,20 +508,6 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn bounded_context_frame() {
-        let mut code = 0xfe;
-        let mut frame = &[b'n', 2, 0, 0xdc, 0x60, 0x4f][..];
-        assert_eq!(
-            read_context(&mut frame, &mut code).unwrap().as_deref(),
-            Some("你")
-        );
-        assert_eq!(code, b'n');
-        assert!(read_context(&mut frame, &mut code).unwrap().is_none());
-        assert!(read_context(&mut &[b'n', 65][..], &mut 0xfe).is_err());
-        assert!(read_context(&mut &[b'n', 1][..], &mut 0xfe).is_err());
-    }
 
     #[test]
     fn codes_and_empty_frame() {
