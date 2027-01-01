@@ -1,8 +1,5 @@
 //! Windows 用户习惯。只记录确认上屏的短词与按应用切换的中英文状态。
-use otoha_rt::{
-    learning::{LearnedPhraseRecord, LearningIndex, types::*},
-    lexicon::Lexicon,
-};
+use otoha_rt::learning::{LearnedPhraseRecord, LearningIndex, types::*};
 use otoha_session::session_fsm::{FsmCandidate, FsmCommitKind, FsmCommitRecord};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -344,9 +341,9 @@ impl Memory {
         }
         true
     }
-    pub fn stage(&mut self, r: &FsmCommitRecord, k: u8, lex: &Lexicon) {
+    pub fn stage(&mut self, r: &FsmCommitRecord, k: u8, lex: &[String]) {
         self.pending = if self.learn {
-            selected(r, k).filter(|w| w.py.split(' ').all(|p| lex.syllable_id(p).is_some()))
+            selected(r, k).filter(|w| w.py.split(' ').all(|p| lex.iter().any(|v| v == p)))
         } else {
             None
         };

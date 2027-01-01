@@ -1,12 +1,8 @@
-//! Windows 社区前端的进程内会话和离线推理。只使用父进程传入的匿名管道。
+//! Windows 社区前端的独立会话和常驻推理。
 //! 许可证：GPL-3.0-or-later
 use anyhow::{Result, ensure};
 use otoha_rt::{
-    composer::{ComposeLruCache, run_compose},
     config::RuntimeConfig,
-    inference::LoadedPack,
-    omp_archive::StagedModelDir,
-    pinyin::{PinyinEngine, builtin_double_pinyin_defs},
     protocol::{ComposeRequest, VERSION},
 };
 use otoha_session::session_fsm::{
@@ -14,10 +10,8 @@ use otoha_session::session_fsm::{
     auto_commit_punct_bit,
 };
 use std::{
-    collections::HashMap,
     io::{self, Read, Write},
     path::Path,
-    time::Instant,
 };
 use zeroize::Zeroizing;
 
@@ -26,50 +20,56 @@ mod memory;
 mod models;
 #[cfg(windows)]
 mod panel;
+#[cfg(windows)]
+mod pipe;
 mod preferences;
 mod studio;
 mod window;
+mod worker;
 use preferences::Preferences;
 
 struct Engine {
     memory: memory::Memory,
     prefs: Preferences,
-    pack: LoadedPack,
-    pinyin: PinyinEngine,
+    client: worker::Client,
+    syllables: Vec<String>,
+    semicolon: bool,
     cfg: RuntimeConfig,
     windows: window::PredictionWindows,
 }
 
 impl Engine {
-    fn load(path: &Path) -> Result<Self> {
-        let staged = StagedModelDir::open_for_check(path)?;
-        let mut pack = LoadedPack::load(staged.path())?;
-        let prefs = Preferences::read();
-        let custom = preferences::home()
-            .map(|dir| dir.join("custom_double_pinyin.json"))
-            .filter(|file| {
-                prefs.scheme == "custom"
-                    && file
-                        .metadata()
-                        .is_ok_and(|m| m.is_file() && m.len() < 65536)
-            })
-            .map(|file| otoha_rt::pinyin::load_custom_double_pinyin(&file))
-            .unwrap_or_else(|| builtin_double_pinyin_defs().remove(0));
-        let pinyin = PinyinEngine::build(&pack.lexicon, custom);
-        let mut cfg = prefs.runtime();
-        models::apply(&mut cfg, &pack.model.manifest);
-        pack.model.apply_runtime_config(&cfg);
+    fn load() -> Result<Self> {
+        let mut client = worker::Client::new()?;
+        let snapshot = client
+            .begin(false)?
+            .ok_or_else(|| anyhow::anyhow!("缺少初始配置"))?;
+        client.end()?;
         Ok(Self {
+            cfg: snapshot.prefs.runtime(),
+            prefs: snapshot.prefs,
+            client,
+            syllables: snapshot.syllables,
+            semicolon: snapshot.semicolon,
             memory: Default::default(),
-            prefs,
-            pack,
-            pinyin,
-            cfg,
             windows: Default::default(),
         })
     }
 
-    fn compose(&mut self, fsm: &mut SessionFsm, cfg: &FsmConfig, cycle: bool) {
+    fn configure(&mut self, personal: bool, app: &str) {
+        self.cfg = self.prefs.runtime();
+        self.cfg.learning_enabled = personal && self.prefs.learn_words;
+        self.memory = memory::Memory::open(
+            preferences::home(),
+            self.cfg.learning_enabled,
+            if personal && self.prefs.remember_apps {
+                app
+            } else {
+                ""
+            },
+        );
+    }
+    fn compose(&mut self, fsm: &mut SessionFsm, cfg: &FsmConfig, cycle: bool) -> Result<()> {
         let (cycle_index, allow_hint) = fsm.prepare_compose_request(cycle, cfg);
         let full = self.prefs.no_windows
             || self.cfg.input_scheme != "full_pinyin"
@@ -94,22 +94,8 @@ impl Engine {
             app: None,
             trace_context: None,
         };
-        let mut out = run_compose(
-            &req,
-            &self.cfg,
-            false,
-            &mut self.pack.model,
-            &self.pack.lexicon,
-            &self.pinyin,
-            &self.pack.rules,
-            &self.pack.policy,
-            &self.prefs,
-            self.cfg.learning_enabled.then_some(&self.memory.index),
-            &mut ComposeLruCache::new(0),
-            &mut HashMap::new(),
-            Instant::now(),
-            &|| false,
-        );
+        let want_matrix = req.want_matrix;
+        let mut out = self.client.compose(req)?;
         // 只拼接候选，不改动状态机中的原始输入和用户确认边界。
         if cut != 0 {
             for cand in &mut out.candidates {
@@ -178,13 +164,14 @@ impl Engine {
             cycle,
             cfg,
         );
-        if req.want_matrix {
+        if want_matrix {
             if let Some(m) = out.matrix.filter(|m| !m.char_columns.is_empty()) {
                 fsm.apply_matrix_payload(matrix::payload(m));
             } else {
                 fsm.matrix_collapse();
             }
         }
+        Ok(())
     }
 }
 
@@ -299,32 +286,8 @@ fn frame(s: &SessionFsm, consumed: bool, external: bool) -> Result<Zeroizing<Vec
     Ok(buf)
 }
 
-fn serve(
-    mut engine: Engine,
-    mut input: impl Read,
-    mut output: impl Write,
-    mut publish: Option<impl FnMut(&SessionFsm, [i32; 4], bool, &Preferences)>,
-) -> Result<()> {
-    let mut session = SessionFsm::new();
-    session.ascii_punct = engine.prefs.ascii_punct;
-    let external = publish.is_some();
-    // 只向支持成功上屏回执的新版系统前端开放学习。离线试打与旧进程不写入。
-    let personal = external && std::env::args_os().any(|a| a == "--personal");
-    if personal {
-        let mut n = [0];
-        input.read_exact(&mut n)?;
-        let mut app = vec![0; n[0] as usize];
-        input.read_exact(&mut app)?;
-        let app = if engine.prefs.remember_apps {
-            std::str::from_utf8(&app).unwrap_or_default()
-        } else {
-            ""
-        };
-        engine.cfg.learning_enabled = engine.prefs.learn_words;
-        engine.memory = memory::Memory::open(preferences::home(), engine.prefs.learn_words, app);
-    }
-    session.set_matrix_config(matrix::config(&engine.cfg, external));
-    let cfg = FsmConfig {
+fn fsm_config(engine: &Engine, external: bool) -> FsmConfig {
+    FsmConfig {
         tools_calculator: engine.cfg.tools_enabled.any_eq_tool_enabled(),
         tools_unicode: engine.cfg.tools_enabled.unicode,
         select_char_brackets: engine.cfg.select_char_brackets,
@@ -344,11 +307,33 @@ fn serve(
         comma_period_paging: engine.prefs.comma_paging,
         brace_punct_mode: engine.prefs.brace.min(2),
         page_size: if external { engine.prefs.size() } else { 5 },
-        scheme_uses_semicolon: engine
-            .pinyin
-            .scheme_uses_semicolon(&engine.cfg.input_scheme),
+        scheme_uses_semicolon: engine.semicolon,
         ..Default::default()
-    };
+    }
+}
+
+fn serve(
+    mut engine: Engine,
+    mut input: impl Read,
+    mut output: impl Write,
+    mut publish: Option<impl FnMut(&SessionFsm, [i32; 4], bool, &Preferences)>,
+) -> Result<()> {
+    let mut session = SessionFsm::new();
+    session.ascii_punct = engine.prefs.ascii_punct;
+    let external = publish.is_some();
+    // 只向支持成功上屏回执的新版系统前端开放学习。离线试打与旧进程不写入。
+    let personal = external && std::env::args_os().any(|a| a == "--personal");
+    let mut app = Zeroizing::new(Vec::new());
+    if personal {
+        let mut n = [0];
+        input.read_exact(&mut n)?;
+        app.resize(n[0] as usize, 0);
+        input.read_exact(&mut app)?;
+    }
+    let app = std::str::from_utf8(&app).unwrap_or_default();
+    engine.configure(personal, app);
+    session.set_matrix_config(matrix::config(&engine.cfg, external));
+    let mut cfg = fsm_config(&engine, external);
     let preferences = std::env::args_os().any(|a| a == "--preferences");
     output.write_all(if external {
         b"OTS3"
@@ -395,6 +380,18 @@ fn serve(
             }
             continue;
         }
+        if !session.is_composing()
+            && k != 0
+            && let Some(snapshot) = engine.client.begin(personal)?
+        {
+            engine.prefs = snapshot.prefs;
+            engine.syllables = snapshot.syllables;
+            engine.semicolon = snapshot.semicolon;
+            engine.configure(personal, app);
+            cfg = fsm_config(&engine, external);
+            session.ascii_punct = engine.prefs.ascii_punct;
+            session.set_matrix_config(matrix::config(&engine.cfg, external));
+        }
         if engine.cfg.learning_enabled && !session.is_composing() && k.is_ascii_lowercase() {
             engine.memory.refresh();
         }
@@ -436,28 +433,38 @@ fn serve(
             && engine.memory.forget(c)
         {
             session.on_forget_succeeded();
-            engine.compose(&mut session, &cfg, false);
+            engine.compose(&mut session, &cfg, false)?;
         } else if action.need_compose {
-            engine.compose(&mut session, &cfg, action.is_cycle_or_hint);
+            engine.compose(&mut session, &cfg, action.is_cycle_or_hint)?;
         }
         engine
             .memory
-            .stage(session.last_commit(), k, &engine.pack.lexicon);
+            .stage(session.last_commit(), k, &engine.syllables);
         let consumed = action.consumed;
         if !session.is_composing() {
             engine.windows.clear();
-            engine.pack.model.clear_all_context_caches();
+            engine.client.end()?;
         }
         if let Some(draw) = publish.as_mut() {
             draw(&session, caret, k == 0, &engine.prefs);
         }
-        output.write_all(&frame(&session, consumed, external)?)?;
+        let mut bytes = frame(&session, consumed, external)?;
+        if personal {
+            bytes[2] |= 0x80
+                | (u8::from(engine.prefs.learn_words) << 3)
+                | (u8::from(engine.prefs.remember_apps) << 4);
+        }
+        output.write_all(&bytes)?;
         output.flush()?;
     }
     Ok(())
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--worker")) {
+        return pipe::run();
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--studio")) {
         return studio::serve();
     }
@@ -477,13 +484,14 @@ fn main() -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("请传入新建的模型目录名"))?;
         std::fs::create_dir(&dest)?;
         otoha_rt::omp_archive::extract_omp_to_dir(&path, Path::new(&dest))?;
-        LoadedPack::load(Path::new(&dest))?;
+        otoha_rt::inference::LoadedPack::load(Path::new(&dest))?;
         return Ok(());
     }
-    let engine = Engine::load(&path)?;
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check")) {
+        models::load(&path)?;
         return Ok(());
     }
+    let engine = Engine::load()?;
     serve(engine, io::stdin().lock(), io::stdout().lock(), popup)
 }
 

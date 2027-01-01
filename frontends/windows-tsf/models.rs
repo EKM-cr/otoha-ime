@@ -109,14 +109,14 @@ pub fn import(dir: &Path, src: &Path) -> Result<()> {
     fs::rename(stage.path(), dest.join(id))?;
     Ok(())
 }
-pub fn switch(dir: &Path, id: &str) -> Result<()> {
-    let name = if id == manifest(&bundled()?)?.metadata.model_id {
-        load(&bundled()?)?;
-        ""
+pub fn prepare<'a>(dir: &Path, id: &'a str) -> Result<(&'a str, LoadedPack)> {
+    if id == manifest(&bundled()?)?.metadata.model_id {
+        Ok(("", load(&bundled()?)?))
     } else {
-        user_pack(dir, id)?;
-        id
-    };
+        Ok((id, user_pack(dir, id)?))
+    }
+}
+pub fn activate(dir: &Path, name: &str) -> Result<()> {
     otoha_protocol::fs_util::atomic_write_bytes(
         &dir.join("active-model.json"),
         &serde_json::to_vec(name)?,

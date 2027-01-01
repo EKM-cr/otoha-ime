@@ -34,7 +34,7 @@ fn handle(dir: &Path, req: Request) -> Result<Value> {
             return handle(dir, Request::Read);
         }
         Request::Switch { id } => {
-            super::models::switch(dir, &id)?;
+            super::worker::Client::switch(id)?;
             return handle(dir, Request::Read);
         }
         Request::Words => return Ok(json!(memory::studio_words(dir, None)?)),

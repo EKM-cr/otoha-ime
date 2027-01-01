@@ -357,6 +357,8 @@ bool Engine::send(BYTE code, Result& reply, const RECT* caret) {
   reply.consumed = (data.bytes[0] & 1) != 0;
   composing_ = panel_ ? (data.bytes[0] & 2) != 0 : !reply.preedit.empty();
   matrix_ = (data.bytes[0] & 4) != 0;
+  if (panel_ && (data.bytes[0] & 0x80))
+    preferences_ = (preferences_ & 8) | ((data.bytes[0] >> 2) & 6);
   ++frame_;
   ++revision_;
   return true;

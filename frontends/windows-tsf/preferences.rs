@@ -53,6 +53,7 @@ pub struct Advanced {
     pub max_segmentation_paths: Option<usize>,
     pub second_sentence_margin: Option<f32>,
     pub second_sentence_margin_auto: Option<bool>,
+    pub partial_completion_enabled: Option<bool>,
     pub max_word_candidates: Option<usize>,
 }
 pub fn home() -> Option<PathBuf> {
@@ -133,6 +134,7 @@ impl Preferences {
             max_segmentation_paths: a.max_segmentation_paths,
             second_sentence_margin: a.second_sentence_margin,
             second_sentence_margin_auto: a.second_sentence_margin_auto,
+            partial_completion_enabled: a.partial_completion_enabled,
             max_word_candidates: a.max_word_candidates,
             ..Default::default()
         });
