@@ -171,7 +171,15 @@ pub(crate) fn draw_chevron(
     }
 }
 
-/// 将单行 cosmic-text Buffer 光栅化并预乘合成至 tiny-skia Pixmap（带面板边界像素级裁切，消除形变期穿帮）。
+/// 差异字形局部上浮与透明度样式（用于 Tab 轮换与停手后前文多段净差异高亮）。
+#[derive(Clone, Copy)]
+pub(crate) struct DiffGlyphStyle<'a> {
+    pub spans: &'a [(usize, usize)],
+    pub lift_y: f32,
+    pub alpha: f32,
+}
+
+/// 将单行 cosmic-text Buffer 光栅化并预乘合成至 tiny-skia Pixmap（带面板边界像素级裁切，支持多段独立差异高亮）。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_buffer(
     pixmap: &mut Pixmap,
@@ -183,7 +191,7 @@ pub(crate) fn draw_buffer(
     scale: f32,
     color: Rgba,
     clip_rect: (i32, i32, i32, i32),
-    diff_range: Option<(usize, usize, f32, f32)>,
+    diff_style: Option<DiffGlyphStyle<'_>>,
 ) {
     let pix_w = pixmap.width() as i32;
     let pix_h = pixmap.height() as i32;
@@ -199,9 +207,13 @@ pub(crate) fn draw_buffer(
     for run in buffer.layout_runs() {
         let line_y = run.line_y;
         for glyph in run.glyphs {
-            let (dy_logical, alpha_mul) = if let Some((ds, de, dy, da)) = diff_range {
-                if glyph.end > ds && glyph.start < de {
-                    (dy, da)
+            let (dy_logical, alpha_mul) = if let Some(style) = diff_style {
+                if style
+                    .spans
+                    .iter()
+                    .any(|&(ds, de)| glyph.end > ds && glyph.start < de)
+                {
+                    (style.lift_y, style.alpha)
                 } else {
                     (0.0, 1.0)
                 }
@@ -610,38 +622,39 @@ pub fn render_frame_pixmap(
             continue;
         }
 
-        // 5a. 差异字青蓝/微樱柔光背景（仅作用于候选 #0）
+        // 5a. 差异字青蓝/微樱柔光背景（支持多段独立胶囊高亮，仅作用于候选 #0）
         let diff_glyph_params = if cand.index == 0
-            && let Some(diff) = active_diff
+            && let Some(diff) = active_diff.as_ref()
         {
+            let spans = diff.active_spans();
             let glow = diff.glow_intensity(now_ms);
-            if glow > 0.01
-                && let Some((x0, x1)) =
-                    byte_range_x_span(&cand.text.buffer, diff.start_byte, diff.end_byte)
-            {
-                let gx0 = tx + x0 - 2.5;
-                let gx1 = (tx + x1 + 2.5).min(cand_clip_right - 2.0);
-                if gx1 > gx0 + 2.0
-                    && let Some(glow_path) = build_rounded_rect(
-                        gx0,
-                        ty + 1.0,
-                        gx1 - gx0,
-                        cand.text.height - 2.0,
-                        4.5,
-                    )
-                {
-                    let mut gp = Paint::default();
-                    gp.set_color(pal.diff_glow.with_alpha_mul(item_alpha * glow).to_skia());
-                    gp.anti_alias = true;
-                    pixmap.fill_path(&glow_path, &gp, FillRule::Winding, transform, None);
+            if glow > 0.01 {
+                for &(ds, de) in spans {
+                    if let Some((x0, x1)) = byte_range_x_span(&cand.text.buffer, ds, de) {
+                        let gx0 = tx + x0 - 2.5;
+                        let gx1 = (tx + x1 + 2.5).min(cand_clip_right - 2.0);
+                        if gx1 > gx0 + 2.0
+                            && let Some(glow_path) = build_rounded_rect(
+                                gx0,
+                                ty + 1.0,
+                                gx1 - gx0,
+                                cand.text.height - 2.0,
+                                4.5,
+                            )
+                        {
+                            let mut gp = Paint::default();
+                            gp.set_color(pal.diff_glow.with_alpha_mul(item_alpha * glow).to_skia());
+                            gp.anti_alias = true;
+                            pixmap.fill_path(&glow_path, &gp, FillRule::Winding, transform, None);
+                        }
+                    }
                 }
             }
-            Some((
-                diff.start_byte,
-                diff.end_byte,
-                diff.lift_offset_y(now_ms),
-                diff.glyph_alpha(now_ms),
-            ))
+            Some(DiffGlyphStyle {
+                spans,
+                lift_y: diff.lift_offset_y(now_ms),
+                alpha: diff.glyph_alpha(now_ms),
+            })
         } else {
             None
         };

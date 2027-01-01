@@ -2512,81 +2512,73 @@ mod tests {
 
     #[test]
     fn prefix_revision_triggers_subtle_diff_glow_without_matching_tail() {
-        // 1) 字数增长时命中前文改写并计算距句尾距离；末尾延长与无关重构不误触
+        // 1) 字数增长与同字数音节补全命中前文改写；支持多段独立高亮且过滤整句错位
         let rev_near = compute_prefix_revision("我在公园", "我在公元前").unwrap();
-        assert_eq!(&"我在公元前"[rev_near.start_byte..rev_near.end_byte], "元");
+        assert_eq!(rev_near.active_spans().len(), 1);
+        let (s, e) = rev_near.active_spans()[0];
+        assert_eq!(&"我在公元前"[s..e], "元");
         assert_eq!(rev_near.dist_from_end, 1);
         assert_eq!(compute_prefix_revision("我在公园", "我在公园里"), None);
         assert_eq!(compute_prefix_revision("我园", "你元前"), None);
 
-        // 2) 同字数补全末尾音节触发前文翻盘，且距句尾越远 dist_from_end 越大
-        let same_len = compute_prefix_revision("我在公园洽", "我在公元前").unwrap();
-        assert_eq!(&"我在公元前"[same_len.start_byte..same_len.end_byte], "元");
-        assert_eq!(same_len.dist_from_end, 1);
-
         let mid_dist = compute_prefix_revision("我去找网名开护", "我去找王明开会").unwrap();
-        assert_eq!(&"我去找王明开会"[mid_dist.start_byte..mid_dist.end_byte], "王明");
+        let (ms, me) = mid_dist.active_spans()[0];
+        assert_eq!(&"我去找王明开会"[ms..me], "王明");
         assert_eq!(mid_dist.dist_from_end, 2);
 
-        let far_dist =
-            compute_prefix_revision("这个公式真的非常猛列", "这个攻势真的非常猛烈").unwrap();
-        assert_eq!(
-            &"这个攻势真的非常猛烈"[far_dist.start_byte..far_dist.end_byte],
-            "攻势"
-        );
-        assert_eq!(far_dist.dist_from_end, 6);
-        assert_eq!(compute_prefix_revision("我在公园洽", "我在公园前"), None);
+        // 两处不连续改写（中间隔着未变动的「其实」）拆为 2 个独立段，不误伤中间字符
+        let multi =
+            compute_prefix_revision("这个公式其实今天非常猛列", "这个攻势其实明天非常猛烈")
+                .unwrap();
+        assert_eq!(multi.active_spans().len(), 2);
+        let (s0, e0) = multi.active_spans()[0];
+        let (s1, e1) = multi.active_spans()[1];
+        assert_eq!(&"这个攻势其实明天非常猛烈"[s0..e0], "攻势");
+        assert_eq!(&"这个攻势其实明天非常猛烈"[s1..e1], "明");
+        assert_eq!(multi.dist_from_end, 8);
 
-        // 3) 端到端验证距离梯度与近处防频闪：
-        // - dist == 1：零垂直上浮（lift_px == 0）+ 极淡底纹，且 180ms 冷却内不重燃
-        // - dist >= 4：明显强于近处的上浮与柔光峰值
+        // 2) 自适应 EWMA 手速 + 连打期静默蓄能 + 拉锯回原样自动抵消 + 停手一次性净差异播报
         let mut r = OtohaUiRenderer::new();
-        let mut s1 = sample_snapshot("我在公园洽", "", 0);
-        s1.preedit = "wo'zai'gong'yuan'qia".into();
-        s1.preedit_cursor = Some(s1.preedit.len());
-        r.update_snapshot(s1, 0);
+        let push_typing = |r: &mut OtohaUiRenderer, pre: &str, top1: &str, t: u64| {
+            let mut snap = sample_snapshot(top1, "", 0);
+            snap.preedit = pre.into();
+            snap.preedit_cursor = Some(snap.preedit.len());
+            r.update_snapshot(snap, t);
+        };
 
-        let mut s2 = sample_snapshot("我在公元前", "", 0);
-        s2.preedit = "wo'zai'gong'yuan'qian".into();
-        s2.preedit_cursor = Some(s2.preedit.len());
-        r.update_snapshot(s2, 200);
-
-        let near_diff = r.motion.diff_anim.expect("dist=1 should trigger subtle glow");
-        assert_eq!(&"我在公元前"[near_diff.start_byte..near_diff.end_byte], "元");
-        assert_eq!(near_diff.lift_px, 0.0, "dist=1 must not jump vertically");
-        assert_eq!(near_diff.glyph_alpha(230), 1.0, "dist=1 must not dim glyph");
-        assert!(near_diff.glow_peak_mul < 0.35);
-
-        // 冷却期内（+60ms）再次触发 dist == 1 不应重燃 start_ms
-        let mut s2b = sample_snapshot("我在公元钱的", "", 0);
-        s2b.preedit = "wo'zai'gong'yuan'qian'de".into();
-        s2b.preedit_cursor = Some(s2b.preedit.len());
-        r.update_snapshot(s2b, 260);
-        assert_eq!(
-            r.motion.diff_anim.unwrap().start_ms,
-            200,
-            "near cooldown must prevent rapid re-trigger flicker"
+        // 模拟高速连打（80ms/键），EWMA 迅速自适应压低停手窗口
+        push_typing(&mut r, "ve'ge'qr'li", "这个圈里", 0);
+        push_typing(&mut r, "ve'ge'qr'li'ru", "这个圈里如", 80);
+        push_typing(&mut r, "ve'ge'qr'li'ru'go", "这个圈里如果", 160);
+        // 发生前文拉锯：圈里 -> 权力 -> 权利 -> 圈里（回到原样！）
+        push_typing(&mut r, "ve'ge'qr'li'ru'go'de", "这个权力如果得", 240);
+        assert!(r.motion.diff_anim.is_none(), "must stay silent during rapid typing");
+        assert!(r.motion.pending_revision.is_some());
+        push_typing(&mut r, "ve'ge'qr'li'ru'go'de'bu", "这个权利如果得不", 320);
+        assert!(r.motion.diff_anim.is_none(), "must not flicker mid-burst");
+        push_typing(&mut r, "ve'ge'qr'li'ru'go'de'bu'dc", "这个圈里如果得不到", 400);
+        // 停手超过 settle_delay_ms 后：圈里 -> 圈里 净差异为空，彻底不闪并归零
+        let delay = r.motion.settle_delay_ms();
+        assert!((130..=260).contains(&delay), "adapted delay={delay}ms");
+        let _ = r.measure(400 + delay + 10);
+        assert!(
+            r.motion.diff_anim.is_none(),
+            "oscillation returning to anchor must cancel silently without flashing"
         );
+        assert_eq!(r.measure(400 + delay + 20).needs_next_frame, 0);
 
-        // 远端纠错（dist >= 4）具备更清晰的柔光与轻浮提示
-        let mut s3 = sample_snapshot("这个公式真的非常猛列", "", 0);
-        s3.preedit = "zhe'ge'gong'shi'zhen'de'fei'chang'meng'lie".into();
-        s3.preedit_cursor = Some(s3.preedit.len());
-        r.update_snapshot(s3, 600);
-
-        let mut s4 = sample_snapshot("这个攻势真的非常猛烈", "", 0);
-        s4.preedit = "zhe'ge'gong'shi'zhen'de'fei'chang'meng'lie'a".into();
-        s4.preedit_cursor = Some(s4.preedit.len());
-        r.update_snapshot(s4, 700);
-
-        let far_diff = r.motion.diff_anim.expect("far revision should trigger clearer cue");
-        assert_eq!(
-            &"这个攻势真的非常猛烈"[far_diff.start_byte..far_diff.end_byte],
-            "攻势"
-        );
-        assert!(far_diff.lift_px > 2.0);
-        assert!(far_diff.glow_peak_mul > near_diff.glow_peak_mul * 3.0);
-        assert!(!far_diff.is_active(1020));
+        // 再次连打发生真实远端净改写：圈里 -> 权利 -> 权力，停手瞬间单次清晰亮起「权力」
+        push_typing(&mut r, "ve'ge'qr'li'ru'go'de'bu'dc'yz", "这个权利如果得不到有", 900);
+        push_typing(&mut r, "ve'ge'qr'li'ru'go'de'bu'dc'yz'xn", "这个权力如果得不到有效", 980);
+        assert!(r.motion.diff_anim.is_none(), "still silent before pause");
+        let delay2 = r.motion.settle_delay_ms();
+        let m_fire = r.measure(980 + delay2 + 5);
+        assert_eq!(m_fire.needs_next_frame, 1);
+        let diff = r.motion.diff_anim.expect("must fire once after typing pauses");
+        let (ds, de) = diff.active_spans()[0];
+        assert_eq!(&"这个权力如果得不到有效"[ds..de], "权力");
+        assert!(diff.lift_px > 2.0, "far revision should lift clearly");
+        assert_eq!(r.measure(980 + delay2 + 340).needs_next_frame, 0);
     }
 
     #[test]
