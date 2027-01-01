@@ -1,0 +1,352 @@
+//! 在离线引擎独立线程复用 Linux 候选窗渲染器。宿主 DLL 不建窗、不绘制。
+use anyhow::Result;
+use otoha_session::session_fsm::SessionFsm;
+use otoha_ui_renderer::{
+    OtohaUiRenderer,
+    layout::{CandidateInput, PanelSnapshot, RenderConfig},
+    tokens::ThemeMode,
+};
+use std::{
+    mem::{size_of, zeroed},
+    ptr::{null, null_mut},
+    sync::{Arc, Mutex, mpsc},
+    time::Instant,
+};
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::Threading::GetCurrentThreadId,
+        UI::{HiDpi::*, WindowsAndMessaging::*},
+    },
+    core::w,
+};
+
+const REFRESH: u32 = WM_APP + 1;
+fn renderer() -> OtohaUiRenderer {
+    let Some(root) = std::env::var_os("SystemRoot") else {
+        return OtohaUiRenderer::new();
+    };
+    let fonts = std::path::PathBuf::from(root).join("Fonts");
+    OtohaUiRenderer::with_font_files(
+        [
+            "NotoSansSC-VF.ttf",
+            "msyh.ttc",
+            "segoeui.ttf",
+            "seguisb.ttf",
+            "seguiemj.ttf",
+            "seguisym.ttf",
+            "CascadiaMono.ttf",
+        ]
+        .into_iter()
+        .map(|file| fonts.join(file)),
+    )
+}
+type Pending = Arc<Mutex<Option<(PanelSnapshot, [i32; 4])>>>;
+
+fn snapshot(s: &SessionFsm) -> PanelSnapshot {
+    if !s.is_composing() {
+        return PanelSnapshot::default();
+    }
+    let start = s.current_page() * s.page_size();
+    let candidates = s
+        .candidates()
+        .iter()
+        .skip(start)
+        .take(s.page_size())
+        .enumerate()
+        .map(|(i, c)| CandidateInput {
+            label: (i + 1).to_string(),
+            text: c.text.clone(),
+            comment: c.comment.clone(),
+            underline_start: 0,
+            underline_end: c.underline_bytes,
+            ghost_punct: None,
+        })
+        .collect();
+    PanelSnapshot {
+        preedit: format!("{}{}", s.confirmed(), s.tail()),
+        preedit_cursor: Some(
+            s.confirmed().len() + s.cursor().saturating_sub(s.seg_start()).min(s.tail().len()),
+        ),
+        cursor_index: Some(s.page_offset()),
+        page_index: Some(s.current_page() as i32),
+        has_prev_page: start > 0,
+        has_next_page: start + s.page_size() < s.candidates().len(),
+        candidates,
+        visible: true,
+        ..Default::default()
+    }
+}
+
+// 只有一个待绘制快照。消息不带文本和指针，慢帧不会让推理线程等待。
+pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4])> {
+    let pending: Pending = Arc::default();
+    let next = pending.clone();
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("otoha-panel".into())
+        .spawn(move || {
+            // 窗口和 GDI 对象仅在本线程使用，主线程关闭管道时整个引擎退出。
+            unsafe {
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                let hwnd = CreateWindowExW(
+                    WS_EX_LAYERED
+                        | WS_EX_TOOLWINDOW
+                        | WS_EX_NOACTIVATE
+                        | WS_EX_TOPMOST
+                        | WS_EX_TRANSPARENT,
+                    w!("STATIC"),
+                    null(),
+                    WS_POPUP | WS_DISABLED,
+                    0,
+                    0,
+                    0,
+                    0,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                );
+                if hwnd.is_null() {
+                    return;
+                }
+                if tx.send(GetCurrentThreadId()).is_err() {
+                    DestroyWindow(hwnd);
+                    return;
+                }
+                let mut ui = renderer();
+                let mut surface = Surface::default();
+                let since = Instant::now();
+                let mut msg: MSG = zeroed();
+                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    if msg.message != REFRESH || !msg.hwnd.is_null() {
+                        DispatchMessageW(&msg);
+                        continue;
+                    }
+                    let Some((snap, [left, top, right, bottom])) = next.lock().unwrap().take()
+                    else {
+                        continue;
+                    };
+                    if !snap.visible {
+                        ShowWindow(hwnd, SW_HIDE);
+                        ui.reset_immediate();
+                        surface = Surface::default();
+                        continue;
+                    }
+                    let caret = RECT {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    };
+                    let mon = MonitorFromRect(&caret, MONITOR_DEFAULTTONEAREST);
+                    let mut info: MONITORINFO = zeroed();
+                    info.cbSize = size_of::<MONITORINFO>() as u32;
+                    if GetMonitorInfoW(mon, &mut info) == 0 {
+                        continue;
+                    }
+                    let wa = info.rcWork;
+                    let (mut dpi, mut dy) = (96, 96);
+                    GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dy);
+                    let scale = (dpi as f32 / 96.).clamp(0.75, 4.);
+                    ui.set_config(RenderConfig {
+                        theme: ThemeMode::Light,
+                        reduced_motion: true,
+                        scale_factor: scale,
+                        max_logical_w: ((wa.right - wa.left) as f32 / scale - 48.)
+                            .clamp(160., 920.),
+                        ..Default::default()
+                    });
+                    let time = since.elapsed().as_millis() as u64;
+                    ui.update_snapshot(snap, time);
+                    let m = ui.measure(time);
+                    let (width, height) = (m.buffer_w, m.buffer_h);
+                    if m.visible == 0 || !surface.draw(&mut ui, width, height, time) {
+                        ShowWindow(hwnd, SW_HIDE);
+                        continue;
+                    }
+                    // 绘制期间有更新则舍弃旧帧，避免提交后又闪现旧候选。
+                    if next.lock().unwrap().is_some() {
+                        continue;
+                    }
+                    let ax = (m.anchor_offset_x as f32 * scale).round() as i32;
+                    let ay = (m.anchor_offset_y as f32 * scale).round() as i32;
+                    let gap = (4. * scale) as i32;
+                    let x = (left - ax).clamp(
+                        wa.left - ax,
+                        (wa.right - width as i32 + ax).max(wa.left - ax),
+                    );
+                    let below = bottom + gap - ay;
+                    let y = if below + height as i32 <= wa.bottom {
+                        below
+                    } else {
+                        (top - height as i32 - gap + ay).max(wa.top - ay)
+                    };
+                    let size = SIZE {
+                        cx: width as i32,
+                        cy: height as i32,
+                    };
+                    let blend = BLENDFUNCTION {
+                        BlendOp: AC_SRC_OVER as u8,
+                        BlendFlags: 0,
+                        SourceConstantAlpha: 255,
+                        AlphaFormat: AC_SRC_ALPHA as u8,
+                    };
+                    if UpdateLayeredWindow(
+                        hwnd,
+                        null_mut(),
+                        &POINT { x, y },
+                        &size,
+                        surface.dc,
+                        &POINT { x: 0, y: 0 },
+                        0,
+                        &blend,
+                        ULW_ALPHA,
+                    ) != 0
+                        && IsWindowVisible(hwnd) == 0
+                    {
+                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    }
+                }
+                DestroyWindow(hwnd);
+            }
+        })?;
+    let tid = rx.recv()?;
+    Ok(move |session: &SessionFsm, caret| {
+        let snap = snapshot(session);
+        let wake = pending.lock().unwrap().replace((snap, caret)).is_none();
+        if wake {
+            // 线程消息只唤醒本进程的绘制线程。
+            unsafe {
+                PostThreadMessageW(tid, REFRESH, 0, 0);
+            }
+        }
+    })
+}
+
+#[derive(Default)]
+struct Surface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    pixels: *mut u8,
+    width: u32,
+    height: u32,
+}
+impl Drop for Surface {
+    fn drop(&mut self) {
+        // 先解除位图与内存 DC 的关联。
+        unsafe {
+            if !self.dc.is_null() {
+                DeleteDC(self.dc);
+            }
+            if !self.bitmap.is_null() {
+                DeleteObject(self.bitmap);
+            }
+        }
+    }
+}
+impl Surface {
+    fn draw(&mut self, ui: &mut OtohaUiRenderer, width: u32, height: u32, time: u64) -> bool {
+        if width == 0 || height == 0 || width > 8192 || height > 4096 {
+            return false;
+        }
+        // 顶向下的预乘 BGRA 缓冲区直接供渲染器写入。容量只增不减，清空时释放。
+        unsafe {
+            if self.width < width || self.height < height {
+                let mut dib: BITMAPINFO = zeroed();
+                let w = width.next_multiple_of(128).max(self.width);
+                let h = height.next_multiple_of(32).max(self.height);
+                dib.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+                dib.bmiHeader.biWidth = w as i32;
+                dib.bmiHeader.biHeight = -(h as i32);
+                dib.bmiHeader.biPlanes = 1;
+                dib.bmiHeader.biBitCount = 32;
+                let mut temp = Surface {
+                    dc: CreateCompatibleDC(null_mut()),
+                    ..Default::default()
+                };
+                if temp.dc.is_null() {
+                    return false;
+                }
+                let mut bits = null_mut();
+                temp.bitmap =
+                    CreateDIBSection(temp.dc, &dib, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+                if temp.bitmap.is_null()
+                    || bits.is_null()
+                    || SelectObject(temp.dc, temp.bitmap).is_null()
+                {
+                    return false;
+                }
+                temp.pixels = bits.cast();
+                temp.width = w;
+                temp.height = h;
+                *self = temp;
+            }
+            let bytes = std::slice::from_raw_parts_mut(
+                self.pixels,
+                (self.width * self.height * 4) as usize,
+            );
+            ui.render_bgra(time, bytes, width, height, self.width * 4);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn draw_panel_when_text_changes() {
+        let started = Instant::now();
+        let mut ui = renderer();
+        eprintln!(
+            "font init {:?} {:?}",
+            started.elapsed(),
+            ui.resolved_fonts()
+        );
+        ui.set_config(RenderConfig {
+            theme: ThemeMode::Light,
+            reduced_motion: true,
+            ..Default::default()
+        });
+        let mut surface = Surface::default();
+        for (i, raw) in ["ni", "nihao", "gaixia", "ni"].iter().enumerate() {
+            let start = Instant::now();
+            let now = 200 * i as u64;
+            let snap = PanelSnapshot {
+                preedit: raw.to_string(),
+                preedit_cursor: Some(raw.len()),
+                cursor_index: Some(0),
+                candidates: ["你好", "拟好", "你", "呢", "您好"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, text)| CandidateInput {
+                        label: (i + 1).to_string(),
+                        text: text.to_string(),
+                        comment: String::new(),
+                        underline_start: 0,
+                        underline_end: 0,
+                        ghost_punct: None,
+                    })
+                    .collect(),
+                visible: true,
+                ..Default::default()
+            };
+            ui.update_snapshot(snap, now);
+            let m = ui.measure(now);
+            assert_eq!(m.visible, 1);
+            assert!(m.buffer_w > 150 && m.buffer_h > 40);
+            assert!(surface.draw(&mut ui, m.buffer_w, m.buffer_h, now));
+            // 检查当前帧的像素，防止窗口初次更新得到全透明帧。
+            let data = unsafe {
+                std::slice::from_raw_parts(
+                    surface.pixels,
+                    (surface.width * m.buffer_h * 4) as usize,
+                )
+            };
+            assert!(data.iter().skip(3).step_by(4).any(|a| *a > 180));
+            eprintln!("frame {}x{} {:?}", m.buffer_w, m.buffer_h, start.elapsed());
+        }
+    }
+}

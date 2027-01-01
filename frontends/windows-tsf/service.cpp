@@ -198,61 +198,6 @@ bool edit(ITfContext* ctx, TfClientId id, const std::wstring& text, RECT& rect,
   return true;
 }
 
-class Popup {
-  HWND hwnd_{};
-  HFONT font_{};
-
- public:
-  ~Popup() { hide(); }
-  void hide() {
-    if (hwnd_) DestroyWindow(hwnd_);
-    if (font_) DeleteObject(font_);
-    hwnd_ = nullptr;
-    font_ = nullptr;
-  }
-  bool show(const Result& r, RECT caret) {
-    if (r.preedit.empty()) {
-      hide();
-      return true;
-    }
-    if (!hwnd_) {
-      hwnd_ = CreateWindowExW(
-          WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, L"STATIC",
-          nullptr, WS_POPUP | WS_DISABLED | WS_BORDER | SS_LEFT | SS_NOPREFIX,
-          0, 0, 0, 0, nullptr, nullptr, module, nullptr);
-      if (!hwnd_) return false;
-      font_ = CreateFontW(-MulDiv(17, GetDpiForWindow(hwnd_), 96), 0, 0, 0,
-                          FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0,
-                          CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
-      SendMessageW(hwnd_, WM_SETFONT, (WPARAM)font_, FALSE);
-    }
-    auto text = r.preedit + L"\n" + r.candidates;
-    MONITORINFO info{sizeof(info)};
-    if (!GetMonitorInfoW(MonitorFromRect(&caret, MONITOR_DEFAULTTONEAREST),
-                         &info))
-      return false;
-    const RECT& wa = info.rcWork;
-    HDC dc = GetDC(hwnd_);
-    if (!dc) return false;
-    auto old = SelectObject(dc, font_);
-    RECT box{};
-    DrawTextW(dc, text.c_str(), -1, &box, DT_CALCRECT | DT_NOPREFIX);
-    LONG width = std::min(std::max(190L, box.right + 24), wa.right - wa.left);
-    box = {0, 0, width - 6, 0};
-    DrawTextW(dc, text.c_str(), -1, &box,
-              DT_CALCRECT | DT_NOPREFIX | DT_WORDBREAK);
-    SelectObject(dc, old);
-    ReleaseDC(hwnd_, dc);
-    LONG height = std::min(box.bottom + 10, wa.bottom - wa.top);
-    LONG x = std::clamp(caret.left, wa.left, wa.right - width);
-    LONG y = caret.bottom + 4;
-    if (y + height > wa.bottom) y = std::max(wa.top, caret.top - height - 4);
-    SetWindowTextW(hwnd_, text.c_str());
-    return SetWindowPos(hwnd_, HWND_TOPMOST, x, y, width, height,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW) != 0;
-  }
-};
-
 class Service final : public ITfTextInputProcessorEx,
                       public ITfKeyEventSink,
                       public ITfThreadMgrEventSink,
@@ -265,10 +210,21 @@ class Service final : public ITfTextInputProcessorEx,
   DWORD focusCookie_ = TF_INVALID_COOKIE;
   Engine engine_;
   InputMode mode_;
-  Popup popup_;
+  // 只在当前前台线程准备引擎。预热时不访问文本或发送按键。
+  void warmup() noexcept {
+    HWND focus = GetFocus();
+    if (!focus || mode_.english() ||
+        GetWindowThreadProcessId(GetForegroundWindow(), nullptr) !=
+            GetCurrentThreadId())
+      return;
+    try {
+      engine_.start(module, true);
+    } catch (...) {
+      engine_.close();
+    }
+  }
   void reset() {
     mode_.cancel();
-    popup_.hide();
     engine_.reset();
   }
 
@@ -337,7 +293,6 @@ class Service final : public ITfTextInputProcessorEx,
     }
     keys_.Reset();
     events_.Reset();
-    popup_.hide();
     engine_.close();
     return S_OK;
   }
@@ -350,6 +305,7 @@ class Service final : public ITfTextInputProcessorEx,
   HRESULT STDMETHODCALLTYPE OnSetFocus(ITfDocumentMgr*,
                                        ITfDocumentMgr*) override {
     reset();
+    warmup();
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE OnPushContext(ITfContext*) override {
@@ -361,13 +317,18 @@ class Service final : public ITfTextInputProcessorEx,
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE OnSetFocus(BOOL focus) override {
-    if (!focus) reset();
+    if (!focus)
+      reset();
+    else
+      warmup();
     return S_OK;
   }
-  HRESULT STDMETHODCALLTYPE OnSetThreadFocus() override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE OnSetThreadFocus() override {
+    warmup();
+    return S_OK;
+  }
   HRESULT STDMETHODCALLTYPE OnKillThreadFocus() override {
     mode_.cancel();
-    popup_.hide();
     engine_.close();
     return S_OK;
   }
@@ -410,7 +371,8 @@ class Service final : public ITfTextInputProcessorEx,
         return false;
       }
       Result out;
-      if (!engine_.start(module) || !engine_.send(code, out, &before)) {
+      if (!engine_.start(module, true) ||
+          !engine_.send(code, out, &before, &rect)) {
         reset();
         return false;
       }
@@ -418,14 +380,9 @@ class Service final : public ITfTextInputProcessorEx,
         reset();
         return false;
       }
-      if (!popup_.show(out, rect)) {
-        reset();
-        if (out.commit.empty()) return false;
-      }
       return out.consumed;
     } catch (...) {
       engine_.close();
-      popup_.hide();
       return false;
     }
   }

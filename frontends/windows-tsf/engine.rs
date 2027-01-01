@@ -20,10 +20,15 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(windows)]
+mod panel;
+mod window;
+
 struct Engine {
     pack: LoadedPack,
     pinyin: PinyinEngine,
     cfg: RuntimeConfig,
+    windows: window::PredictionWindows,
 }
 
 impl Engine {
@@ -40,7 +45,12 @@ impl Engine {
         };
         cfg.sanitize();
         pack.model.apply_runtime_config(&cfg);
-        Ok(Self { pack, pinyin, cfg })
+        Ok(Self {
+            pack,
+            pinyin,
+            cfg,
+            windows: Default::default(),
+        })
     }
 
     fn compose(
@@ -51,14 +61,15 @@ impl Engine {
         context: Option<String>,
     ) {
         let (cycle_index, allow_hint) = fsm.prepare_compose_request(cycle, cfg);
+        let (cut, prefix) = self.windows.select(fsm, cycle);
         let mut req = ComposeRequest {
             version: VERSION,
             request: 1,
             session: 1,
-            raw: fsm.tail().into(),
+            raw: fsm.tail()[cut..].into(),
             full_raw: fsm.raw().into(),
-            seg_start: fsm.seg_start(),
-            confirmed: fsm.confirmed().into(),
+            seg_start: fsm.seg_start() + cut,
+            confirmed: format!("{}{prefix}", fsm.confirmed()),
             scheme: Some("full_pinyin".into()),
             cycle_index,
             allow_hint,
@@ -69,7 +80,7 @@ impl Engine {
             app: None,
             trace_context: None,
         };
-        let out = run_compose(
+        let mut out = run_compose(
             &req,
             &self.cfg,
             // 敏感控件在前端直接放行，普通输入仅在内存中消歧。
@@ -87,6 +98,37 @@ impl Engine {
             &|| false,
         );
         req.context_before_cursor.zeroize();
+        // 只拼接候选，不改动状态机中的原始输入和用户确认边界。
+        if cut != 0 {
+            for cand in &mut out.candidates {
+                cand.start = fsm.seg_start();
+                cand.text.insert_str(0, prefix);
+                if let Some(canonical) = cand.canonical_text.as_mut() {
+                    canonical.insert_str(0, prefix);
+                }
+                if cand.underline_bytes > 0 {
+                    cand.underline_bytes += prefix.len();
+                }
+                cand.preedit.insert_str(0, &fsm.tail()[..cut]);
+            }
+            if let Some(prev) = out.prev_syllable_cut.as_mut() {
+                *prev += cut;
+            }
+        }
+        let display = out.display_preedit.as_deref().unwrap_or("");
+        if !cycle
+            && !out.is_partial
+            && out.sentence_count > 0
+            && let Some(top) = out.candidates.first()
+            && top.end == fsm.raw().len()
+        {
+            self.windows.advance(fsm, cut, display, &top.text);
+        }
+        if cut != 0
+            && let Some(shown) = out.display_preedit.as_mut()
+        {
+            shown.insert_str(0, &fsm.tail()[..cut]);
+        }
         let candidates = out
             .candidates
             .into_iter()
@@ -144,10 +186,10 @@ fn key(code: u8) -> Option<FsmKeyEvent> {
 }
 
 // 一个回复只有一个写入者。长度按字节计，文本为三个带长度的 UTF-16LE 字段。
-fn frame(s: &SessionFsm, consumed: bool) -> Result<Zeroizing<Vec<u8>>> {
+fn frame(s: &SessionFsm, consumed: bool, external: bool) -> Result<Zeroizing<Vec<u8>>> {
     let mut panel = Zeroizing::new(String::new());
     let mut preedit = Zeroizing::new(String::new());
-    if s.is_composing() {
+    if !external && s.is_composing() {
         preedit.push_str(s.confirmed());
         let cursor = s.cursor().saturating_sub(s.seg_start()).min(s.tail().len());
         let (left, right) = s.tail().split_at(cursor);
@@ -170,7 +212,8 @@ fn frame(s: &SessionFsm, consumed: bool) -> Result<Zeroizing<Vec<u8>>> {
             panel.push_str(&c.text);
         }
     }
-    let mut buf = Zeroizing::new(vec![0, 0, u8::from(consumed)]);
+    let flags = u8::from(consumed) | (u8::from(external && s.is_composing()) << 1);
+    let mut buf = Zeroizing::new(vec![0, 0, flags]);
     for text in [&s.last_commit().commit_text, &*preedit, &*panel] {
         let len = u16::try_from(text.encode_utf16().count())?;
         buf.extend(len.to_le_bytes());
@@ -207,19 +250,45 @@ fn read_context(input: &mut impl Read, code: &mut u8) -> Result<Option<String>> 
     Ok((!text.is_empty()).then_some(text))
 }
 
-fn serve(mut engine: Engine, mut input: impl Read, mut output: impl Write) -> Result<()> {
+fn serve(
+    mut engine: Engine,
+    mut input: impl Read,
+    mut output: impl Write,
+    mut publish: Option<impl FnMut(&SessionFsm, [i32; 4])>,
+) -> Result<()> {
     let mut session = SessionFsm::new();
     let cfg = FsmConfig {
         tools_calculator: false,
         tools_unicode: false,
         ..Default::default()
     };
-    let use_context =
-        std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--context"));
-    output.write_all(if use_context { b"OTS2" } else { b"OTS1" })?;
+    let external = publish.is_some();
+    let use_context = external
+        || std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--context"));
+    output.write_all(if external {
+        b"OTS3"
+    } else if use_context {
+        b"OTS2"
+    } else {
+        b"OTS1"
+    })?;
     output.flush()?;
     let mut code = [0];
-    while input.read(&mut code)? == 1 {
+    loop {
+        let mut caret = [0; 4];
+        if external {
+            let mut bytes = [0; 16];
+            if input.read(&mut bytes[..1])? == 0 {
+                break;
+            }
+            input.read_exact(&mut bytes[1..])?;
+            for (v, b) in caret.iter_mut().zip(bytes.as_chunks::<4>().0) {
+                *v = i32::from_le_bytes(*b);
+            }
+            input.read_exact(&mut code)?;
+        } else if input.read(&mut code)? == 0 {
+            break;
+        }
         let mut context = Zeroizing::new(if use_context {
             read_context(&mut input, &mut code[0])?
         } else {
@@ -241,21 +310,33 @@ fn serve(mut engine: Engine, mut input: impl Read, mut output: impl Write) -> Re
             false
         };
         if !session.is_composing() {
+            engine.windows.clear();
             engine.pack.model.clear_all_context_caches();
         }
-        output.write_all(&frame(&session, consumed)?)?;
+        if let Some(draw) = publish.as_mut() {
+            draw(&session, caret);
+        }
+        output.write_all(&frame(&session, consumed, external)?)?;
         output.flush()?;
     }
     Ok(())
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    let popup = if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--panel")) {
+        Some(panel::start()?)
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let popup: Option<fn(&SessionFsm, [i32; 4])> = None;
     let path = std::env::current_exe()?.with_file_name("model.omp");
     let engine = Engine::load(&path)?;
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check")) {
         return Ok(());
     }
-    serve(engine, io::stdin().lock(), io::stdout().lock())
+    serve(engine, io::stdin().lock(), io::stdout().lock(), popup)
 }
 
 #[cfg(test)]
@@ -283,7 +364,7 @@ mod tests {
         assert_eq!(key(b'n').unwrap().ascii_ch, b'n');
         assert_eq!(key(32).unwrap().key, Key::Space);
         assert_eq!(
-            &**frame(&SessionFsm::new(), false).unwrap(),
+            &**frame(&SessionFsm::new(), false, false).unwrap(),
             &[7, 0, 0, 0, 0, 0, 0, 0, 0]
         );
     }
@@ -296,6 +377,6 @@ mod tests {
         }
         assert!(fsm.is_composing());
         fsm.clear_privacy_and_quotes();
-        assert_eq!(frame(&fsm, false).unwrap().len(), 9);
+        assert_eq!(frame(&fsm, false, false).unwrap().len(), 9);
     }
 }

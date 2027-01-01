@@ -3373,6 +3373,7 @@ dependencies = [
  "chrono",
  "otoha-protocol",
  "otoha-session",
+ "otoha-ui-renderer",
  "pulp",
  "rand_core 0.6.4",
  "rayon",
@@ -3387,6 +3388,7 @@ dependencies = [
  "sha2 0.10.9",
  "tar",
  "uuid",
+ "windows-sys 0.59.0",
  "zeroize",
 ]
 

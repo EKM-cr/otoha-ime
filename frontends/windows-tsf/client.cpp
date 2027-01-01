@@ -98,8 +98,10 @@ struct Handle {
   }
 };
 }  // namespace
-bool Engine::start(HMODULE module) {
+bool Engine::start(HMODULE module, bool panel) {
+  if (process_ && WaitForSingleObject(process_, 0) == WAIT_OBJECT_0) close();
   if (process_) return true;
+  panel_ = panel;
   auto path = modulePath(module);
   if (path.empty()) return false;
   auto dir = path.substr(0, path.find_last_of(L'\\'));
@@ -133,7 +135,7 @@ bool Engine::start(HMODULE module) {
   if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size))
     return fail();
   PROCESS_INFORMATION pi{};
-  auto command = L"\"" + exe + L"\" --context";
+  auto command = L"\"" + exe + (panel ? L"\" --panel" : L"\" --context");
   bool ok = UpdateProcThreadAttribute(
                 si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                 handles, sizeof(handles), nullptr, nullptr) &&
@@ -192,27 +194,35 @@ bool Engine::read(void* dst, DWORD length, DWORD timeout) {
 bool Engine::ready(DWORD timeout) {
   if (initialized_) return true;
   char magic[4];
-  if (!process_ || !read(magic, 4, timeout) || memcmp(magic, "OTS2", 4) != 0)
+  if (!process_ || !read(magic, 4, timeout) ||
+      memcmp(magic, panel_ ? "OTS3" : "OTS2", 4) != 0)
     return fail();
   initialized_ = true;
   return true;
 }
 
-bool Engine::send(BYTE code, Result& reply, const BeforeCursor* context) {
+bool Engine::send(BYTE code, Result& reply, const BeforeCursor* context,
+                  const RECT* caret) {
   reply = {};
   DWORD sent = 0;
   WORD n = 0;
   if (!ready(2000)) return fail();
-  BYTE request[3 + 2 * BeforeCursor::limit]{code};
+  // OTS3 固定在按键帧之前传入屏幕坐标，绘制全部由外部进程完成。
+  BYTE request[sizeof(RECT) + 3 + 2 * BeforeCursor::limit]{};
+  DWORD offset = panel_ ? sizeof(RECT) : 0;
+  if (panel_ && caret) memcpy(request, caret, sizeof(RECT));
+  BYTE* payload = request + offset;
+  payload[0] = code;
   DWORD size = 1;
   if (context && context->length && context->length <= BeforeCursor::limit &&
       needsContext(code)) {
-    request[0] = 0xfe;
-    request[1] = code;
-    request[2] = static_cast<BYTE>(context->length);
+    payload[0] = 0xfe;
+    payload[1] = code;
+    payload[2] = static_cast<BYTE>(context->length);
     size = 3 + 2 * context->length;
-    memcpy(request + 3, context->text, size - 3);
+    memcpy(payload + 3, context->text, size - 3);
   }
+  size += offset;
   bool written =
       WriteFile(input_, request, size, &sent, nullptr) && sent == size;
   SecureZeroMemory(request, sizeof(request));
@@ -228,15 +238,15 @@ bool Engine::send(BYTE code, Result& reply, const BeforeCursor* context) {
     WORD len = 0;
     memcpy(&len, &data.bytes[pos], 2);
     pos += 2;
-    size_t size = sizeof(wchar_t) * len;
-    if (pos + size > n) return fail();
+    size_t bytes = sizeof(wchar_t) * len;
+    if (pos + bytes > n) return fail();
     field->resize(len);
-    memcpy(field->data(), &data.bytes[pos], size);
-    pos += size;
+    memcpy(field->data(), &data.bytes[pos], bytes);
+    pos += bytes;
   }
   if (pos != n) return fail();
-  reply.consumed = data.bytes[0] != 0;
-  composing_ = !reply.preedit.empty();
+  reply.consumed = (data.bytes[0] & 1) != 0;
+  composing_ = panel_ ? (data.bytes[0] & 2) != 0 : !reply.preedit.empty();
   return true;
 }
 void Engine::reset() noexcept {

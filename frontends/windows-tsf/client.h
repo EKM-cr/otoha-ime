@@ -62,9 +62,10 @@ class Engine {
   Engine(const Engine&) = delete;
   Engine& operator=(const Engine&) = delete;
   ~Engine() { close(); }
-  bool start(HMODULE module);
+  bool start(HMODULE module, bool panel = false);
   bool ready(DWORD timeout);
-  bool send(BYTE code, Result& reply, const BeforeCursor* context = nullptr);
+  bool send(BYTE code, Result& reply, const BeforeCursor* context = nullptr,
+            const RECT* caret = nullptr);
   void reset() noexcept;
   void close();
   bool composing() const { return composing_; }
@@ -73,6 +74,6 @@ class Engine {
   bool read(void* dst, DWORD length, DWORD timeout);
   bool fail();
   HANDLE process_ = nullptr, input_ = nullptr, output_ = nullptr;
-  bool initialized_ = false, composing_ = false;
+  bool initialized_ = false, composing_ = false, panel_ = false;
 };
 }  // namespace otoha

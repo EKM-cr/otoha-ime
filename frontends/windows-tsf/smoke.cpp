@@ -50,6 +50,16 @@ int main() {
   CHECK(!engine.composing() && enter("guo\r") && r.commit == L"guo");
   CHECK(enter("woxiangshishizhegeshurufa ") && r.commit.size() >= 8 &&
         !engine.composing());
+  // 跨两个窗口后回删，原文、候选与提交边界必须仍属于完整输入。
+  const std::string phrase =
+      "jintianwanshangyiqiquchifanranhouwomenzaiqugongyuansanbukanfengjing";
+  CHECK(enter(phrase) && engine.composing() && r.commit.empty());
+  CHECK(enter(std::string(phrase.size() - 5, '\b')) && enter("\r"));
+  CHECK(r.commit == L"jinti" && !engine.composing());
+  CHECK(enter(phrase) && !r.candidates.empty());
+  auto first = r.candidates.substr(0, r.candidates.find(L'\n'));
+  CHECK(first.size() > 3 && enter(" ") && r.commit == first.substr(3));
+  CHECK(!engine.composing());
   engine.close();
   CHECK(!engine.send('a', r));
   return 0;
