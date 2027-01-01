@@ -62,9 +62,18 @@ struct Generation {
 #[derive(Default)]
 pub struct Pool {
     active: Mutex<Option<Arc<Generation>>>,
+    learning: Mutex<Option<Memory>>,
 }
 
 impl Pool {
+    pub fn invalidate_learning(&self) {
+        if let Ok(mut learning) = self.learning.lock()
+            && let Some(m) = learning.as_mut()
+            && m.invalidate_if_cleared()
+        {
+            *learning = None;
+        }
+    }
     fn current(&self, switch: Option<&str>) -> Result<Arc<Generation>> {
         // 完整加载可能较慢，先在锁外完成。校验失败不改变磁盘选择及现有会话。
         let home = preferences::home();
@@ -145,7 +154,6 @@ pub struct Session {
     id: u64,
     current: Option<Arc<Generation>>,
     last: std::sync::Weak<Generation>,
-    memory: Memory,
     learn: bool,
 }
 impl Session {
@@ -155,7 +163,6 @@ impl Session {
             id,
             current: None,
             last: Default::default(),
-            memory: Default::default(),
             learn: false,
         }
     }
@@ -183,13 +190,7 @@ impl Session {
                 let state = self.pool.current(None)?;
                 let changed = !self.last.ptr_eq(&Arc::downgrade(&state));
                 self.last = Arc::downgrade(&state);
-                let learn = personal && state.snapshot.prefs.learn_words;
-                if learn != self.learn {
-                    self.memory = Memory::open(preferences::home(), learn, "");
-                    self.learn = learn;
-                } else if learn {
-                    self.memory.refresh()
-                }
+                self.learn = personal && state.snapshot.prefs.learn_words;
                 let reply = changed.then(|| {
                     Box::new(Snapshot {
                         prefs: state.snapshot.prefs.clone(),
@@ -228,6 +229,20 @@ impl Session {
                 let mut cfg = state.cfg.clone();
                 cfg.learning_enabled = self.learn;
                 model.apply_runtime_config(&cfg);
+                // 整个服务只保留一份可撤销的学习索引。每次推理重新核对代号。
+                let mut learning = self
+                    .pool
+                    .learning
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("学习库不可用"))?;
+                let index = if self.learn {
+                    let m =
+                        learning.get_or_insert_with(|| Memory::open(preferences::home(), true, ""));
+                    m.refresh();
+                    Some(&m.index)
+                } else {
+                    None
+                };
                 let out = run_compose(
                     &req,
                     &cfg,
@@ -238,7 +253,7 @@ impl Session {
                     rules,
                     policy,
                     &state.snapshot.prefs,
-                    self.learn.then_some(&self.memory.index),
+                    index,
                     &mut ComposeLruCache::new(0),
                     &mut HashMap::new(),
                     Instant::now(),
@@ -285,6 +300,13 @@ impl Client {
             Self::Local(session) => session.handle(req),
             #[cfg(windows)]
             Self::Remote(file) => super::pipe::call(file, &req),
+        }
+    }
+    pub fn invalidate_learning(&self) {
+        match self {
+            Self::Local(session) => session.pool.invalidate_learning(),
+            #[cfg(windows)]
+            Self::Remote(_) => {}
         }
     }
     pub fn switch(id: String) -> Result<()> {

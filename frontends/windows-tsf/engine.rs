@@ -314,9 +314,9 @@ fn fsm_config(engine: &Engine, external: bool) -> FsmConfig {
 
 fn serve(
     mut engine: Engine,
-    mut input: impl Read,
+    mut input: impl Read + Send + 'static,
     mut output: impl Write,
-    mut publish: Option<impl FnMut(&SessionFsm, [i32; 4], bool, &Preferences)>,
+    mut publish: Option<impl FnMut(&SessionFsm, [i32; 4], bool, &Preferences, bool)>,
 ) -> Result<()> {
     let mut session = SessionFsm::new();
     session.ascii_punct = engine.prefs.ascii_punct;
@@ -353,23 +353,54 @@ fn serve(
         output.write_all(&[flags])?;
     }
     output.flush()?;
-    let mut code = [0];
-    loop {
-        let mut caret = [0; 4];
-        if external {
-            let mut bytes = [0; 16];
-            if input.read(&mut bytes[..1])? == 0 {
+    // 阻塞读单独进行，使闲置的会话也能擦除学习索引、旧候选和待确认选择。
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 17];
+        let start = if external { 0 } else { 16 };
+        while input.read_exact(&mut buf[start..]).is_ok() {
+            if tx.send(buf).is_err() {
                 break;
             }
-            input.read_exact(&mut bytes[1..])?;
-            for (v, b) in caret.iter_mut().zip(bytes.as_chunks::<4>().0) {
-                *v = i32::from_le_bytes(*b);
-            }
-            input.read_exact(&mut code)?;
-        } else if input.read(&mut code)? == 0 {
-            break;
         }
-        let k = code[0];
+    });
+    let mut caret = [0; 4];
+    loop {
+        let packet = if engine.memory.watching() {
+            match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(v) => Some(v),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(_) => break,
+            }
+        } else if let Ok(v) = rx.recv() {
+            Some(v)
+        } else {
+            break;
+        };
+        let cleared = engine.memory.invalidate_if_cleared();
+        if cleared {
+            engine.client.invalidate_learning();
+            engine.windows.clear();
+            let raw = Zeroizing::new(session.raw().to_owned());
+            session.clear_privacy_and_quotes();
+            // 只重放原始编码，不沿用旧候选、锁定片段、矩阵或学习排序。
+            for b in raw.bytes() {
+                if let Some(ev) = key(b) {
+                    session.on_key(ev, &cfg);
+                }
+            }
+            if session.is_composing() {
+                engine.compose(&mut session, &cfg, false)?;
+            }
+            if let Some(draw) = publish.as_mut() {
+                draw(&session, caret, true, &engine.prefs, false);
+            }
+        }
+        let Some(packet) = packet else { continue };
+        for (v, b) in caret.iter_mut().zip(packet[..16].as_chunks::<4>().0) {
+            *v = i32::from_le_bytes(*b);
+        }
+        let k = packet[16];
         ensure!(k != 0xfe, "不接受扩展文本帧");
         // 单向回执和模式通知不产生候选帧，不能推进鼠标帧号。
         if personal && (0xb0..=0xb2).contains(&k) {
@@ -396,6 +427,7 @@ fn serve(
             engine.memory.refresh();
         }
         let action = match k {
+            0x81..=0x90 if cleared => Default::default(),
             // 工具模式的数字键用于输入数值，点击必须直接选中对应候选。
             0x81..=0x89 if session.is_composing() && !session.is_matrix_active() => session
                 .select_candidate(
@@ -446,7 +478,7 @@ fn serve(
             engine.client.end()?;
         }
         if let Some(draw) = publish.as_mut() {
-            draw(&session, caret, k == 0, &engine.prefs);
+            draw(&session, caret, k == 0, &engine.prefs, true);
         }
         let mut bytes = frame(&session, consumed, external)?;
         if personal {
@@ -475,7 +507,7 @@ fn main() -> Result<()> {
         None
     };
     #[cfg(not(windows))]
-    let popup: Option<fn(&SessionFsm, [i32; 4], bool, &Preferences)> = None;
+    let popup: Option<fn(&SessionFsm, [i32; 4], bool, &Preferences, bool)> = None;
     let path = std::env::current_exe()?.with_file_name("model.omp");
     // 仅在打包时预展开同目录的归档。拒绝复用目标，防止混入旧模型的文件。
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--stage-model")) {
@@ -492,7 +524,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let engine = Engine::load()?;
-    serve(engine, io::stdin().lock(), io::stdout().lock(), popup)
+    serve(engine, io::stdin(), io::stdout().lock(), popup)
 }
 
 #[cfg(test)]

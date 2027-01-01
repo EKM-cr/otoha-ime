@@ -328,7 +328,7 @@ impl From<&super::Preferences> for Style {
 }
 
 // 只有一个待绘制快照。消息不带文本和指针，慢帧不会让推理线程等待。
-pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4], bool, &super::Preferences)> {
+pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4], bool, &super::Preferences, bool)> {
     let listener = Listener::from_args();
     let pending: Pending = Arc::default();
     let next = pending.clone();
@@ -608,8 +608,14 @@ pub fn start() -> Result<impl FnMut(&SessionFsm, [i32; 4], bool, &super::Prefere
     let tid = rx.recv()?;
     let mut frame = 0u32;
     Ok(
-        move |session: &SessionFsm, caret, reset: bool, prefs: &super::Preferences| {
-            frame = frame.wrapping_add(1);
+        move |session: &SessionFsm,
+              caret,
+              reset: bool,
+              prefs: &super::Preferences,
+              advance: bool| {
+            if advance {
+                frame = frame.wrapping_add(1);
+            }
             let snap = snapshot(session);
             let mut grid = matrix_snapshot(session, &snap);
             if let Some(g) = &mut grid {

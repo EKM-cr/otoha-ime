@@ -209,15 +209,19 @@ pub fn run() -> Result<()> {
     let profile = preferences::home()
         .and_then(|p| p.parent().map(std::path::Path::to_owned))
         .context("缺少用户目录")?;
+    let pool = Arc::new(Pool::default());
+    let watch = pool.clone();
     thread::spawn(move || {
         loop {
-            thread::sleep(Duration::from_secs(5));
+            for _ in 0..50 {
+                thread::sleep(Duration::from_millis(100));
+                watch.invalidate_learning();
+            }
             if !profile.is_dir() || exe.metadata().and_then(|m| m.modified()).ok() != Some(stamp) {
                 std::process::exit(0)
             }
         }
     });
-    let pool = Arc::new(Pool::default());
     for id in 1.. {
         let file = next;
         let connected = unsafe {

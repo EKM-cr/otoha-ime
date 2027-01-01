@@ -279,6 +279,30 @@ impl Memory {
         m.refresh();
         m
     }
+    pub fn watching(&self) -> bool {
+        self.dir.is_some()
+    }
+    // 清空标记独立于词库的修改时间。连未回执的选择也必须一起作废。
+    pub fn invalidate_if_cleared(&mut self) -> bool {
+        let Some(dir) = &self.dir else { return false };
+        let Ok((_lock, epoch)) = guard(dir) else {
+            self.pending = None;
+            self.initial = None;
+            self.modified = None;
+            let stale = !self.index.is_empty();
+            self.index.clear_zeroize();
+            return stale;
+        };
+        if self.epoch == epoch {
+            return false;
+        }
+        self.epoch = epoch;
+        self.initial = None;
+        self.pending = None;
+        self.modified = None;
+        self.index.clear_zeroize();
+        true
+    }
     pub fn refresh(&mut self) {
         let Some(dir) = self.dir.as_ref() else { return };
         let Ok((_lock, epoch)) = guard(dir) else {
@@ -293,6 +317,9 @@ impl Memory {
             .ok();
         if self.epoch == epoch && modified.is_some() && modified == self.modified {
             return;
+        }
+        if self.epoch != epoch {
+            self.pending = None;
         }
         self.epoch = epoch;
         self.modified = None;
@@ -513,8 +540,13 @@ mod tests {
         fs::write(&cfg, br#"{"learn_words":true,"remember_apps":true}"#)?;
         a.pending = Some(w);
         let lock = dir.join("memory.lock");
-        fs::write(&lock, [1; 16])?;
-        fs::remove_file(&path)?;
+        let mut idle = open("testb.exe");
+        assert_eq!(idle.initial, Some(true));
+        studio_clear(&dir)?;
+        assert!(idle.invalidate_if_cleared());
+        assert!(idle.initial.is_none());
+        assert!(a.invalidate_if_cleared());
+        assert!(a.pending.is_none() && a.index.is_empty());
         a.accept();
         b.set_mode(true);
         assert!(!path.exists());
