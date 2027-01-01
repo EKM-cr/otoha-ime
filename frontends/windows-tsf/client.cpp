@@ -133,10 +133,11 @@ bool Engine::start(HMODULE module) {
   if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size))
     return fail();
   PROCESS_INFORMATION pi{};
+  auto command = L"\"" + exe + L"\" --context";
   bool ok = UpdateProcThreadAttribute(
                 si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                 handles, sizeof(handles), nullptr, nullptr) &&
-            CreateProcessW(exe.c_str(), nullptr, nullptr, nullptr, TRUE,
+            CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE,
                            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
                            nullptr, dir.c_str(), &si.StartupInfo, &pi);
   DeleteProcThreadAttributeList(si.lpAttributeList);
@@ -191,19 +192,31 @@ bool Engine::read(void* dst, DWORD length, DWORD timeout) {
 bool Engine::ready(DWORD timeout) {
   if (initialized_) return true;
   char magic[4];
-  if (!process_ || !read(magic, 4, timeout) || memcmp(magic, "OTS1", 4) != 0)
+  if (!process_ || !read(magic, 4, timeout) || memcmp(magic, "OTS2", 4) != 0)
     return fail();
   initialized_ = true;
   return true;
 }
 
-bool Engine::send(BYTE code, Result& reply) {
+bool Engine::send(BYTE code, Result& reply, const BeforeCursor* context) {
   reply = {};
   DWORD sent = 0;
   WORD n = 0;
-  if (!ready(750) || !WriteFile(input_, &code, 1, &sent, nullptr) ||
-      sent != 1 || !read(&n, 2, 350) || n < 7 || n > 32766)
-    return fail();
+  if (!ready(2000)) return fail();
+  BYTE request[3 + 2 * BeforeCursor::limit]{code};
+  DWORD size = 1;
+  if (context && context->length && context->length <= BeforeCursor::limit &&
+      needsContext(code)) {
+    request[0] = 0xfe;
+    request[1] = code;
+    request[2] = static_cast<BYTE>(context->length);
+    size = 3 + 2 * context->length;
+    memcpy(request + 3, context->text, size - 3);
+  }
+  bool written =
+      WriteFile(input_, request, size, &sent, nullptr) && sent == size;
+  SecureZeroMemory(request, sizeof(request));
+  if (!written || !read(&n, 2, 350) || n < 7 || n > 32766) return fail();
   struct Frame {
     std::array<BYTE, 32768> bytes;
     ~Frame() { SecureZeroMemory(bytes.data(), bytes.size()); }

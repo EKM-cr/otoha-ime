@@ -105,7 +105,8 @@ bool sensitive(ITfContext* ctx, TfEditCookie cookie, ITfRange* range,
   return reject;
 }
 
-// 同步读写会话均不读取宿主正文。推理在两次编辑锁之间完成。
+// 仅在输入范围检查通过后读取选区起点之前的短上文，不读取选中内容。
+// 推理在两次编辑锁之间完成。
 class Edit final : public ITfEditSession, public Counted {
  public:
   Edit(ITfContext* ctx, const std::wstring& text) : ctx_(ctx), text_(text) {}
@@ -150,6 +151,20 @@ class Edit final : public ITfEditSession, public Counted {
       }
       return S_OK;
     }
+    if (capture) {
+      ComPtr<ITfRange> prior;
+      LONG shifted = 0;
+      ULONG count = 0;
+      if (SUCCEEDED(range->Clone(&prior)) && prior &&
+          SUCCEEDED(prior->Collapse(cookie, TF_ANCHOR_START)) &&
+          SUCCEEDED(prior->ShiftStart(cookie, -BeforeCursor::limit, &shifted,
+                                      nullptr)) &&
+          shifted < 0 && !sensitive(ctx_.Get(), cookie, prior.Get(), hwnd) &&
+          SUCCEEDED(prior->GetText(cookie, 0, before.text, BeforeCursor::limit,
+                                   &count)) &&
+          count <= BeforeCursor::limit)
+        before.length = count;
+    }
     BOOL clipped = FALSE;
     if (view) {
       located =
@@ -158,7 +173,8 @@ class Edit final : public ITfEditSession, public Counted {
     }
     return S_OK;
   }
-  bool located = false;
+  bool capture = false, located = false;
+  BeforeCursor before;
   RECT rect{};
 
  private:
@@ -166,17 +182,19 @@ class Edit final : public ITfEditSession, public Counted {
   std::wstring text_;
 };
 
-bool edit(ITfContext* ctx, TfClientId id, const std::wstring& text,
-          RECT& rect) {
+bool edit(ITfContext* ctx, TfClientId id, const std::wstring& text, RECT& rect,
+          BeforeCursor* before = nullptr) {
   ComPtr<Edit> task;
   task.Attach(new (std::nothrow) Edit(ctx, text));
   if (!task) return false;
+  task->capture = before != nullptr;
   HRESULT result = E_FAIL;
   DWORD flags = TF_ES_SYNC | (text.empty() ? TF_ES_READ : TF_ES_READWRITE);
   if (FAILED(ctx->RequestEditSession(id, task.Get(), flags, &result)) ||
       result != S_OK)
     return false;
   if (task->located) rect = task->rect;
+  if (before) *before = task->before;
   return true;
 }
 
@@ -385,12 +403,14 @@ class Service final : public ITfTextInputProcessorEx,
       POINT pt{};
       GetCursorPos(&pt);
       RECT rect{pt.x, pt.y, pt.x, pt.y};
-      if (disabled(ctx) || !edit(ctx, id_, {}, rect)) {
+      BeforeCursor before;
+      if (disabled(ctx) ||
+          !edit(ctx, id_, {}, rect, needsContext(code) ? &before : nullptr)) {
         reset();
         return false;
       }
       Result out;
-      if (!engine_.start(module) || !engine_.send(code, out)) {
+      if (!engine_.start(module) || !engine_.send(code, out, &before)) {
         reset();
         return false;
       }

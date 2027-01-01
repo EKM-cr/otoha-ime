@@ -3,6 +3,7 @@
 #include "client.h"
 
 #include <imm.h>
+#include <richedit.h>
 
 #include <algorithm>
 
@@ -12,7 +13,7 @@ struct Preview {
   otoha::Engine engine;
   otoha::InputMode mode;
   HWND left{}, right{};
-  HFONT body{}, heading{}, small{};
+  HFONT body{}, heading{}, hintFont{};
   HBRUSH background = CreateSolidBrush(RGB(243, 246, 250));
   std::wstring preedit, choices;
   int dpi = 96;
@@ -21,7 +22,7 @@ struct Preview {
     DeleteObject(background);
     DeleteObject(heading);
     DeleteObject(body);
-    DeleteObject(small);
+    DeleteObject(hintFont);
   }
   void layout(HWND hwnd) {
     RECT rc{};
@@ -35,7 +36,7 @@ struct Preview {
     };
     setFont(body, 19, FW_NORMAL);
     setFont(heading, 25, FW_BOLD);
-    setFont(small, 15, FW_NORMAL);
+    setFont(hintFont, 15, FW_NORMAL);
     int width = (rc.right - px(80)) / 2;
     for (auto edit : {left, right}) {
       SendMessageW(edit, WM_SETFONT, (WPARAM)body, FALSE);
@@ -77,7 +78,7 @@ struct Preview {
     label(x, px(58), end,
           L"左栏用音羽全拼，右栏用当前系统输入法。切换到右栏后可用 Win + "
           L"空格换输入法。",
-          small, gray);
+          hintFont, gray);
     label(x, px(93), mid, L"01   音羽  ·  本地推理", body, blue);
     label(mid, px(93), end, L"02   系统输入法", body, dark);
     label(x, base, end,
@@ -87,9 +88,9 @@ struct Preview {
           body, blue);
     if (!mode.english() && choices.empty()) {
       label(x, base + px(48), end, L"试着连续输入  jintianwanshangyiqiquchifan",
-            small, gray);
-      label(x, base + px(83), end, L"或输入  woxiangshishizhegeshurufa", small,
-            gray);
+            hintFont, gray);
+      label(x, base + px(83), end, L"或输入  woxiangshishizhegeshurufa",
+            hintFont, gray);
     }
     size_t first = 0;
     for (int row = 0; row < 5 && first < choices.size(); ++row) {
@@ -102,7 +103,7 @@ struct Preview {
     label(x, rc.bottom - px(45), end,
           L"空格选中     1–5 选词     ↑ ↓ 切换     PgUp / PgDn 翻页     Enter "
           L"原文     Esc 取消     Shift 中英切换",
-          small, gray);
+          hintFont, gray);
     EndPaint(hwnd, &ps);
   }
 };
@@ -116,15 +117,15 @@ LRESULT CALLBACK windowProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
   if (!p) return DefWindowProcW(h, msg, w, l);
   switch (msg) {
     case WM_CREATE: {
-      auto make = [&]() {
+      auto make = [&](const wchar_t* cls) {
         return CreateWindowExW(
-            0, L"EDIT", L"",
+            0, cls, L"",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE |
                 ES_AUTOVSCROLL | ES_WANTRETURN,
             0, 0, 1, 1, h, nullptr, GetModuleHandleW(nullptr), nullptr);
       };
-      p->left = make();
-      p->right = make();
+      p->left = make(MSFTEDIT_CLASS);
+      p->right = make(L"EDIT");
       if (!p->left || !p->right) return -1;
       ImmAssociateContextEx(p->left, nullptr, 0);
       return 0;
@@ -164,6 +165,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
   bool test = wcscmp(args, L"--self-test") == 0;
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   Preview p;
+  if (!LoadLibraryExW(L"msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32))
+    return 1;
   if (!p.engine.start(inst) || !p.engine.ready(15000)) {
     if (test) return 1;
     MessageBoxW(
@@ -235,7 +238,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
       }
       if (key) {
         otoha::Result r;
-        if (!p.engine.send(key, r)) {
+        otoha::BeforeCursor before;
+        if (otoha::needsContext(key)) {
+          CHARRANGE selection{};
+          SendMessageW(p.left, EM_EXGETSEL, 0,
+                       reinterpret_cast<LPARAM>(&selection));
+          if (selection.cpMin > 0) {
+            TEXTRANGEW tr{
+                {std::max(0L, selection.cpMin - before.limit), selection.cpMin},
+                before.text};
+            before.length = static_cast<ULONG>(SendMessageW(
+                p.left, EM_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&tr)));
+          }
+        }
+        if (!p.engine.send(key, r, &before)) {
           p.clear(h);
           if (test) {
             DestroyWindow(h);

@@ -18,7 +18,7 @@ use std::{
     path::Path,
     time::Instant,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 struct Engine {
     pack: LoadedPack,
@@ -32,7 +32,10 @@ impl Engine {
         let mut pack = LoadedPack::load(staged.path())?;
         let pinyin = PinyinEngine::build(&pack.lexicon, builtin_double_pinyin_defs()[0].clone());
         let mut cfg = RuntimeConfig {
-            privacy_mode: true,
+            learning_enabled: false,
+            stats_enabled: false,
+            auto_app_mode_enabled: false,
+            context_disambiguation_enabled: true,
             ..Default::default()
         };
         cfg.sanitize();
@@ -40,9 +43,15 @@ impl Engine {
         Ok(Self { pack, pinyin, cfg })
     }
 
-    fn compose(&mut self, fsm: &mut SessionFsm, cfg: &FsmConfig, cycle: bool) {
+    fn compose(
+        &mut self,
+        fsm: &mut SessionFsm,
+        cfg: &FsmConfig,
+        cycle: bool,
+        context: Option<String>,
+    ) {
         let (cycle_index, allow_hint) = fsm.prepare_compose_request(cycle, cfg);
-        let req = ComposeRequest {
+        let mut req = ComposeRequest {
             version: VERSION,
             request: 1,
             session: 1,
@@ -54,7 +63,7 @@ impl Engine {
             cycle_index,
             allow_hint,
             client_config_version: 0,
-            context_before_cursor: None,
+            context_before_cursor: context,
             want_matrix: false,
             pinned_spans: Vec::new(),
             app: None,
@@ -63,7 +72,7 @@ impl Engine {
         let out = run_compose(
             &req,
             &self.cfg,
-            // 敏感控件在前端直接放行。普通输入保留神经解码，隐私模式独立禁用学习与缓存。
+            // 敏感控件在前端直接放行，普通输入仅在内存中消歧。
             false,
             &mut self.pack.model,
             &self.pack.lexicon,
@@ -77,6 +86,7 @@ impl Engine {
             Instant::now(),
             &|| false,
         );
+        req.context_before_cursor.zeroize();
         let candidates = out
             .candidates
             .into_iter()
@@ -172,6 +182,31 @@ fn frame(s: &SessionFsm, consumed: bool) -> Result<Zeroizing<Vec<u8>>> {
     Ok(buf)
 }
 
+// 兼容旧前端的单字节按键。扩展帧只带当前请求的上文，按 UTF-16 代码单元限长。
+fn read_context(input: &mut impl Read, code: &mut u8) -> Result<Option<String>> {
+    if *code != 0xfe {
+        return Ok(None);
+    }
+    let mut header = [0; 2];
+    input.read_exact(&mut header)?;
+    *code = header[0];
+    let len = header[1] as usize;
+    ensure!(len <= 64 && key(*code).is_some(), "输入帧无效");
+    let mut bytes = Zeroizing::new([0u8; 128]);
+    input.read_exact(&mut bytes[..2 * len])?;
+    let mut units = bytes[..2 * len]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| u16::from_le_bytes(*b))
+        .peekable();
+    if units.peek().is_some_and(|c| (0xdc00..=0xdfff).contains(c)) {
+        units.next();
+    }
+    let text: String = char::decode_utf16(units).map_while(Result::ok).collect();
+    Ok((!text.is_empty()).then_some(text))
+}
+
 fn serve(mut engine: Engine, mut input: impl Read, mut output: impl Write) -> Result<()> {
     let mut session = SessionFsm::new();
     let cfg = FsmConfig {
@@ -179,10 +214,17 @@ fn serve(mut engine: Engine, mut input: impl Read, mut output: impl Write) -> Re
         tools_unicode: false,
         ..Default::default()
     };
-    output.write_all(b"OTS1")?;
+    let use_context =
+        std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--context"));
+    output.write_all(if use_context { b"OTS2" } else { b"OTS1" })?;
     output.flush()?;
     let mut code = [0];
     while input.read(&mut code)? == 1 {
+        let mut context = Zeroizing::new(if use_context {
+            read_context(&mut input, &mut code[0])?
+        } else {
+            None
+        });
         let consumed = if let Some(ev) = key(code[0]) {
             if session.raw().len() >= 256 && (code[0].is_ascii_lowercase() || code[0] == b'\'') {
                 // 编码已满时保留待选内容，仍允许退格、撤销与选词。
@@ -190,7 +232,7 @@ fn serve(mut engine: Engine, mut input: impl Read, mut output: impl Write) -> Re
             } else {
                 let action = session.on_key(ev, &cfg);
                 if action.need_compose {
-                    engine.compose(&mut session, &cfg, action.is_cycle_or_hint);
+                    engine.compose(&mut session, &cfg, action.is_cycle_or_hint, context.take());
                 }
                 action.consumed
             }
@@ -219,6 +261,20 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_context_frame() {
+        let mut code = 0xfe;
+        let mut frame = &[b'n', 2, 0, 0xdc, 0x60, 0x4f][..];
+        assert_eq!(
+            read_context(&mut frame, &mut code).unwrap().as_deref(),
+            Some("你")
+        );
+        assert_eq!(code, b'n');
+        assert!(read_context(&mut frame, &mut code).unwrap().is_none());
+        assert!(read_context(&mut &[b'n', 65][..], &mut 0xfe).is_err());
+        assert!(read_context(&mut &[b'n', 1][..], &mut 0xfe).is_err());
+    }
 
     #[test]
     fn codes_and_empty_frame() {

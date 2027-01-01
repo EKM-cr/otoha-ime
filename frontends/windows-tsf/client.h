@@ -11,6 +11,18 @@ struct Result {
   std::wstring commit, preedit, candidates;
 };
 
+struct BeforeCursor {
+  static constexpr LONG limit = 64;
+  wchar_t text[limit + 1]{};
+  ULONG length = 0;
+  ~BeforeCursor() { SecureZeroMemory(text, sizeof(text)); }
+};
+
+inline bool needsContext(BYTE code) {
+  return (code >= 'a' && code <= 'z') || code == '\'' || code == VK_BACK ||
+         code == VK_TAB || code == 7;
+}
+
 // 仅翻译当前输入法需要的按键。零表示交回宿主。
 BYTE mapKey(WPARAM key, bool composing, bool shift, bool bypass);
 BYTE translateKey(WPARAM key, bool composing);
@@ -52,7 +64,7 @@ class Engine {
   ~Engine() { close(); }
   bool start(HMODULE module);
   bool ready(DWORD timeout);
-  bool send(BYTE code, Result& reply);
+  bool send(BYTE code, Result& reply, const BeforeCursor* context = nullptr);
   void reset() noexcept;
   void close();
   bool composing() const { return composing_; }

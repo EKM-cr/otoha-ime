@@ -76,6 +76,20 @@ bool test(ITfThreadMgr* mgr, HWND field) {
     return false;
   GetWindowTextW(field, value, 16);
   if (std::wstring_view(value) != L"nihao你") return false;
+  // 同一串拼音在不同光标前文下应有不同的首选。只用固定样例。
+  auto contextCase = [&](const wchar_t* prefix, const wchar_t* expected) {
+    SetWindowTextW(field, prefix);
+    SendMessageW(field, EM_SETSEL, wcslen(prefix), wcslen(prefix));
+    for (auto k : std::wstring_view(L"GAI'XIA "))
+      if (!press(k == L'\'' ? VK_OEM_7 : k, true)) return false;
+    GetWindowTextW(field, value, 16);
+    return std::wstring_view(value) == expected;
+  };
+  if (!contextCase(L"你帮我", L"你帮我改下") ||
+      !contextCase(L"项羽兵败", L"项羽兵败垓下")) {
+    std::fputs("Context ranking mismatch.\n", stderr);
+    return false;
+  }
   SetWindowTextW(field, L"");
   SendMessageW(field, EM_SETPASSWORDCHAR, L'*', 0);
   if (!SendMessageW(field, EM_GETPASSWORDCHAR, 0, 0) || !press('N', false))
