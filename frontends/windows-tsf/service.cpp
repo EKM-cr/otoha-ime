@@ -261,6 +261,14 @@ class Service final : public ITfTextInputProcessorEx,
     field_ = nullptr;
     engine_.reset();
   }
+  bool allowShift(ITfContext* ctx) {
+    RECT rect{};
+    if (!shortcutDown() && !disabled(ctx) && edit(ctx, id_, {}, rect))
+      return true;
+    mode_.cancel();
+    if (engine_.composing()) reset();
+    return false;
+  }
   void restoreMode(ITfContext* ctx, WPARAM w) noexcept {
     if (engine_.initialized()) {
       engine_.restoreMode(mode_);
@@ -402,11 +410,11 @@ class Service final : public ITfTextInputProcessorEx,
                                           BOOL* eat) override {
     if (!eat) return E_POINTER;
     // 交还宿主的组合键可能只经过试探回调。
-    restoreMode(ctx, w);
     if (InputMode::shift(w)) {
-      *eat = !shortcutDown() && !disabled(ctx);
+      *eat = allowShift(ctx);
       return S_OK;
     }
+    restoreMode(ctx, w);
     BYTE code = translateKey(w, engine_.composing(), engine_.matrix());
     bool pass = mode_.passSeparator(w, code, engine_.composing(),
                                     shortcutDown() || (GetKeyState(VK_SHIFT) & 0x8000));
@@ -417,12 +425,14 @@ class Service final : public ITfTextInputProcessorEx,
                                       BOOL* eat) override {
     if (!eat) return E_POINTER;
     *eat = FALSE;
-    restoreMode(ctx, w);
     if (InputMode::shift(w)) {
-      mode_.press(flags, !shortcutDown() && !disabled(ctx));
+      if (!allowShift(ctx)) return S_OK;
+      restoreMode(ctx, w);
+      mode_.press(flags, true);
       *eat = mode_.pending(w);
       return S_OK;
     }
+    restoreMode(ctx, w);
     mode_.cancel();
     if (mode_.english()) return S_OK;
     BYTE code = translateKey(w, engine_.composing(), engine_.matrix());
@@ -470,19 +480,18 @@ class Service final : public ITfTextInputProcessorEx,
       return false;
     }
   }
-  HRESULT STDMETHODCALLTYPE OnTestKeyUp(ITfContext*, WPARAM w, LPARAM,
+  HRESULT STDMETHODCALLTYPE OnTestKeyUp(ITfContext* ctx, WPARAM w, LPARAM,
                                         BOOL* eat) override {
     if (!eat) return E_POINTER;
-    *eat = mode_.pending(w);
+    *eat = mode_.pending(w) && allowShift(ctx);
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE OnKeyUp(ITfContext* ctx, WPARAM w, LPARAM,
                                     BOOL* eat) override {
     if (!eat) return E_POINTER;
     *eat = FALSE;
-    if (!mode_.release(w, !shortcutDown()) || disabled(ctx)) return S_OK;
-    RECT rect{};
-    if (engine_.rememberApps() && !edit(ctx, id_, {}, rect)) return S_OK;
+    if (!mode_.pending(w) || !allowShift(ctx) || !mode_.release(w, true))
+      return S_OK;
     // 交给引擎提交已编辑的原文，不向宿主发送回车。
     if (engine_.composing() &&
         !dispatch(ctx, engine_.matrix() ? 0xab : VK_RETURN))

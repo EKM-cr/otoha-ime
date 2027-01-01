@@ -28,7 +28,7 @@ struct IsolatedProfile {
     root = base;
     if (!fs::create_directory(root / L"OtohaTSF")) return false;
     std::ofstream config(root / L"OtohaTSF" / L"settings.json");
-    config << R"({"learn_words":true,"remember_apps":true})";
+    config << R"({"learn_words":true,"remember_apps":false})";
     config.close();
     return config.good() &&
            SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str());
@@ -141,11 +141,13 @@ bool test(ITfThreadMgr* mgr, HWND field) {
   }
   SetWindowTextW(field, L"");
   SendMessageW(field, EM_SETPASSWORDCHAR, L'*', 0);
-  if (!SendMessageW(field, EM_GETPASSWORDCHAR, 0, 0) || !press('N', false))
+  if (!SendMessageW(field, EM_GETPASSWORDCHAR, 0, 0) || !press('N', false) ||
+      !press(VK_SHIFT, false))
     return false;
   SendMessageW(field, EM_SETPASSWORDCHAR, 0, 0);
+  if (!press('N', true) || !press(VK_ESCAPE, true)) return false;
   if (!SendMessageW(field, EM_SETREADONLY, TRUE, 0)) return false;
-  return press('N', false) && GetWindowTextLengthW(field) == 0;
+  return press('N', false) && press(VK_SHIFT, false) && GetWindowTextLengthW(field) == 0;
 }
 
 bool run() {
