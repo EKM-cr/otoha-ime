@@ -12,6 +12,20 @@
 
 int main() {
   using namespace otoha;
+  InputMode mode;
+  CHECK(!mode.english() && !mode.release(VK_SHIFT, true));
+  mode.press(0, true);
+  mode.press(1L << 30, true);
+  CHECK(mode.release(VK_LSHIFT, true));
+  CHECK(!mode.release(VK_LSHIFT, true));
+  mode.press(0, true);
+  mode.cancel();
+  mode.press(1L << 30, true);
+  CHECK(!mode.release(VK_RSHIFT, true));
+  mode.press(0, false);
+  CHECK(!mode.release(VK_SHIFT, true));
+  mode.press(0, true);
+  CHECK(!mode.release(VK_SHIFT, false));
   CHECK(!mapKey('A', false, false, true));
   CHECK(!mapKey('K', true, true, false));
   CHECK(!mapKey(VK_RETURN, false, false, false));

@@ -16,6 +16,34 @@ BYTE mapKey(WPARAM key, bool composing, bool shift, bool bypass);
 BYTE translateKey(WPARAM key, bool composing);
 std::wstring modulePath(HMODULE module);
 
+// 只在松开时确认单击。组合键、按键重复和失焦都不能造成额外切换。
+bool shortcutDown();
+class InputMode {
+ public:
+  static bool shift(WPARAM key) {
+    return key == VK_SHIFT || key == VK_LSHIFT || key == VK_RSHIFT;
+  }
+  bool english() const { return english_; }
+  void cancel() { pending_ = false; }
+  void press(LPARAM flags, bool allowed) {
+    if (!allowed)
+      cancel();
+    else if (!(flags & (1L << 30)))
+      pending_ = !pending_;
+  }
+  bool pending(WPARAM key) const { return pending_ && shift(key); }
+  bool release(WPARAM key, bool allowed) {
+    if (!pending(key)) return false;
+    cancel();
+    return allowed;
+  }
+  void toggle() { english_ = !english_; }
+
+ private:
+  bool pending_ = false;
+  bool english_ = false;
+};
+
 class Engine {
  public:
   Engine() = default;

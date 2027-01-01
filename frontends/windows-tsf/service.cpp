@@ -246,8 +246,10 @@ class Service final : public ITfTextInputProcessorEx,
   DWORD cookie_ = TF_INVALID_COOKIE;
   DWORD focusCookie_ = TF_INVALID_COOKIE;
   Engine engine_;
+  InputMode mode_;
   Popup popup_;
   void reset() {
+    mode_.cancel();
     popup_.hide();
     engine_.reset();
   }
@@ -309,6 +311,7 @@ class Service final : public ITfTextInputProcessorEx,
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE Deactivate() override {
+    mode_ = {};
     if (keys_) keys_->UnadviseKeyEventSink(id_);
     if (events_) {
       events_->UnadviseSink(focusCookie_);
@@ -345,6 +348,7 @@ class Service final : public ITfTextInputProcessorEx,
   }
   HRESULT STDMETHODCALLTYPE OnSetThreadFocus() override { return S_OK; }
   HRESULT STDMETHODCALLTYPE OnKillThreadFocus() override {
+    mode_.cancel();
     popup_.hide();
     engine_.close();
     return S_OK;
@@ -352,54 +356,79 @@ class Service final : public ITfTextInputProcessorEx,
   HRESULT STDMETHODCALLTYPE OnTestKeyDown(ITfContext* ctx, WPARAM w, LPARAM,
                                           BOOL* eat) override {
     if (!eat) return E_POINTER;
-    *eat = translateKey(w, engine_.composing()) != 0 && !disabled(ctx);
+    // 交还宿主的组合键可能只经过试探回调。
+    if (!InputMode::shift(w)) mode_.cancel();
+    *eat =
+        (InputMode::shift(w)
+             ? !shortcutDown()
+             : !mode_.english() && translateKey(w, engine_.composing()) != 0) &&
+        !disabled(ctx);
     return S_OK;
   }
-  HRESULT STDMETHODCALLTYPE OnKeyDown(ITfContext* ctx, WPARAM w, LPARAM,
+  HRESULT STDMETHODCALLTYPE OnKeyDown(ITfContext* ctx, WPARAM w, LPARAM flags,
                                       BOOL* eat) override {
     if (!eat) return E_POINTER;
     *eat = FALSE;
+    if (InputMode::shift(w)) {
+      mode_.press(flags, !shortcutDown() && !disabled(ctx));
+      *eat = mode_.pending(w);
+      return S_OK;
+    }
+    mode_.cancel();
+    if (mode_.english()) return S_OK;
+    BYTE code = translateKey(w, engine_.composing());
+    if (code) *eat = dispatch(ctx, code);
+    return S_OK;
+  }
+  bool dispatch(ITfContext* ctx, BYTE code) {
     try {
-      BYTE code = translateKey(w, engine_.composing());
       POINT pt{};
       GetCursorPos(&pt);
       RECT rect{pt.x, pt.y, pt.x, pt.y};
-      if (!code || disabled(ctx) || !edit(ctx, id_, {}, rect)) {
+      if (disabled(ctx) || !edit(ctx, id_, {}, rect)) {
         reset();
-        return S_OK;
+        return false;
       }
       Result out;
       if (!engine_.start(module) || !engine_.send(code, out)) {
         reset();
-        return S_OK;
+        return false;
       }
       if (!out.commit.empty() && !edit(ctx, id_, out.commit, rect)) {
         reset();
-        return S_OK;
+        return false;
       }
       if (!popup_.show(out, rect)) {
         reset();
-        if (out.commit.empty()) return S_OK;
+        if (out.commit.empty()) return false;
       }
-      *eat = out.consumed;
+      return out.consumed;
     } catch (...) {
       engine_.close();
       popup_.hide();
+      return false;
     }
-    return S_OK;
   }
-  HRESULT STDMETHODCALLTYPE OnTestKeyUp(ITfContext*, WPARAM, LPARAM,
+  HRESULT STDMETHODCALLTYPE OnTestKeyUp(ITfContext*, WPARAM w, LPARAM,
                                         BOOL* eat) override {
     if (!eat) return E_POINTER;
-    *eat = FALSE;
+    *eat = mode_.pending(w);
     return S_OK;
   }
-  HRESULT STDMETHODCALLTYPE OnKeyUp(ITfContext* ctx, WPARAM w, LPARAM l,
+  HRESULT STDMETHODCALLTYPE OnKeyUp(ITfContext* ctx, WPARAM w, LPARAM,
                                     BOOL* eat) override {
-    return OnTestKeyUp(ctx, w, l, eat);
+    if (!eat) return E_POINTER;
+    *eat = FALSE;
+    if (!mode_.release(w, !shortcutDown()) || disabled(ctx)) return S_OK;
+    // 交给引擎提交已编辑的原文，不向宿主发送回车。
+    if (engine_.composing() && !dispatch(ctx, VK_RETURN)) return S_OK;
+    mode_.toggle();
+    *eat = TRUE;
+    return S_OK;
   }
   HRESULT STDMETHODCALLTYPE OnPreservedKey(ITfContext*, REFGUID,
                                            BOOL* eat) override {
+    mode_.cancel();
     if (!eat) return E_POINTER;
     *eat = FALSE;
     return S_OK;

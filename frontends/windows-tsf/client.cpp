@@ -71,11 +71,14 @@ BYTE mapKey(WPARAM key, bool composing, bool shift, bool bypass) {
   }
 }
 
-BYTE translateKey(WPARAM key, bool composing) {
+bool shortcutDown() {
   auto down = [](int vk) { return (GetKeyState(vk) & 0x8000) != 0; };
-  return mapKey(key, composing, down(VK_SHIFT),
-                down(VK_CONTROL) || down(VK_MENU) || down(VK_LWIN) ||
-                    down(VK_RWIN) || (GetKeyState(VK_CAPITAL) & 1));
+  return down(VK_CONTROL) || down(VK_MENU) || down(VK_LWIN) || down(VK_RWIN);
+}
+
+BYTE translateKey(WPARAM key, bool composing) {
+  return mapKey(key, composing, (GetKeyState(VK_SHIFT) & 0x8000) != 0,
+                shortcutDown() || (GetKeyState(VK_CAPITAL) & 1));
 }
 
 std::wstring modulePath(HMODULE module) {

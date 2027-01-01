@@ -26,7 +26,8 @@ Get-FileHash -LiteralPath $model -Algorithm SHA256
 | 选择和翻页 | 方向键、Page Up / Page Down |
 | 整句轮换 | 组句中按 Tab |
 | 提交原文、取消、修改 | Enter、Esc、Backspace |
-| 英文透传 | Caps Lock 开启时 |
+| 切换中英文 | 单按左或右 Shift，若有未提交的拼音则先提交原文。组合键不切换 |
+| 临时英文透传 | Caps Lock 开启时 |
 
 ## 实现范围
 
@@ -79,4 +80,4 @@ cmake --build target/windows-tsf --config Release --target otoha-installed-test
 ctest --test-dir target/windows-tsf -C Release -R tsf-installed --output-on-failure
 ```
 
-测试只在本进程激活音羽，通过系统按键管理器向自己的 RichEdit 传入两组固定拼音及空格，确认得到“你好你好”，再检查密码和只读状态下音羽是否放行。候选窗可能短暂显示。用 `-DOTOHA_TEST_INSTALLED_TSF=OFF` 重新配置可关闭此项。
+测试只在本进程激活音羽，通过系统按键管理器向自己的 RichEdit 传入固定拼音，检查连续上屏、退格后单按 Shift 提交原文、英文放行、切回中文及密码框和只读控件放行。候选窗可能短暂显示。用 `-DOTOHA_TEST_INSTALLED_TSF=OFF` 重新配置可关闭此项。

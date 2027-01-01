@@ -64,6 +64,18 @@ bool test(ITfThreadMgr* mgr, HWND field) {
   wchar_t value[16]{};
   GetWindowTextW(field, value, 16);
   if (std::wstring_view(value) != L"你好你好") return false;
+  // 退格后的原文应直接上屏。英文放行字母，空缓冲单按再切回中文。
+  SetWindowTextW(field, L"");
+  for (auto key : std::wstring_view(L"NIHAOP\b"))
+    if (!press(key, true)) return false;
+  if (!press(VK_SHIFT, true) || !press('A', false)) return false;
+  GetWindowTextW(field, value, 16);
+  if (std::wstring_view(value) != L"nihao") return false;
+  if (!press(VK_SHIFT, true) || !press('N', true) || !press('I', true) ||
+      !press(VK_SPACE, true))
+    return false;
+  GetWindowTextW(field, value, 16);
+  if (std::wstring_view(value) != L"nihao你") return false;
   SetWindowTextW(field, L"");
   SendMessageW(field, EM_SETPASSWORDCHAR, L'*', 0);
   if (!SendMessageW(field, EM_GETPASSWORDCHAR, 0, 0) || !press('N', false))

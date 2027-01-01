@@ -10,6 +10,7 @@ namespace {
 constexpr wchar_t title[] = L"音羽  ·  Windows 试打";
 struct Preview {
   otoha::Engine engine;
+  otoha::InputMode mode;
   HWND left{}, right{};
   HFONT body{}, heading{}, small{};
   HBRUSH background = CreateSolidBrush(RGB(243, 246, 250));
@@ -46,6 +47,7 @@ struct Preview {
     InvalidateRect(hwnd, nullptr, TRUE);
   }
   void clear(HWND hwnd) {
+    mode.cancel();
     engine.reset();
     preedit.clear();
     choices.clear();
@@ -78,9 +80,12 @@ struct Preview {
           small, gray);
     label(x, px(93), mid, L"01   音羽  ·  本地推理", body, blue);
     label(mid, px(93), end, L"02   系统输入法", body, dark);
-    label(x, base, end, preedit.empty() ? L"等待输入拼音" : preedit, body,
-          blue);
-    if (choices.empty()) {
+    label(x, base, end,
+          mode.english()    ? L"英文输入，单按 Shift 切回中文"
+          : preedit.empty() ? L"等待输入拼音"
+                            : preedit,
+          body, blue);
+    if (!mode.english() && choices.empty()) {
       label(x, base + px(48), end, L"试着连续输入  jintianwanshangyiqiquchifan",
             small, gray);
       label(x, base + px(83), end, L"或输入  woxiangshishizhegeshurufa", small,
@@ -96,7 +101,7 @@ struct Preview {
     }
     label(x, rc.bottom - px(45), end,
           L"空格选中     1–5 选词     ↑ ↓ 切换     PgUp / PgDn 翻页     Enter "
-          L"原文     Esc 取消",
+          L"原文     Esc 取消     Shift 中英切换",
           small, gray);
     EndPaint(hwnd, &ps);
   }
@@ -187,6 +192,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
                  reinterpret_cast<LPARAM>(p.left));
     PostMessageW(p.left, WM_KEYDOWN, 'A', 0);
     PostMessageW(p.left, WM_KEYDOWN, VK_RETURN, 0);
+    for (char key : std::string("NIHAO"))
+      PostMessageW(p.left, WM_KEYDOWN, key, 0);
+    for (int i = 0; i < 2; ++i) {
+      PostMessageW(p.left, WM_KEYDOWN, VK_SHIFT, 0);
+      PostMessageW(p.left, WM_KEYUP, VK_SHIFT, 0);
+    }
     PostMessageW(h, WM_APP, 0, 0);
   } else {
     ShowWindow(h, show);
@@ -198,17 +209,30 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
       wchar_t left[32]{}, right[32]{};
       GetWindowTextW(p.left, left, 32);
       GetWindowTextW(p.right, right, 32);
-      bool ok = std::wstring(left) == L"你好a" &&
+      bool ok = std::wstring(left) == L"你好anihao" && !p.mode.english() &&
                 std::wstring(right) == L"右栏" && p.preedit.empty() &&
                 p.choices.empty();
       DestroyWindow(h);
       return ok ? 0 : 1;
     }
     if (msg.hwnd == p.left && msg.message == WM_LBUTTONDOWN) p.clear(h);
-    if (msg.hwnd == p.left && msg.message == WM_KEYDOWN) {
-      BYTE key =
-          test ? otoha::mapKey(msg.wParam, p.engine.composing(), false, false)
-               : otoha::translateKey(msg.wParam, p.engine.composing());
+    if (msg.hwnd == p.left && msg.message == WM_SYSKEYDOWN) p.mode.cancel();
+    if (msg.hwnd == p.left &&
+        (msg.message == WM_KEYDOWN || msg.message == WM_KEYUP)) {
+      BYTE key = 0;
+      bool toggle = false;
+      if (msg.message == WM_KEYUP) {
+        toggle = p.mode.release(msg.wParam, test || !otoha::shortcutDown());
+        if (toggle && p.engine.composing()) key = VK_RETURN;
+      } else if (otoha::InputMode::shift(msg.wParam)) {
+        p.mode.press(msg.lParam, test || !otoha::shortcutDown());
+      } else {
+        p.mode.cancel();
+        if (!p.mode.english())
+          key = test ? otoha::mapKey(msg.wParam, p.engine.composing(), false,
+                                     false)
+                     : otoha::translateKey(msg.wParam, p.engine.composing());
+      }
       if (key) {
         otoha::Result r;
         if (!p.engine.send(key, r)) {
@@ -226,7 +250,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int show) {
         if (!r.commit.empty())
           SendMessageW(p.left, EM_REPLACESEL, TRUE, (LPARAM)r.commit.c_str());
         InvalidateRect(h, nullptr, FALSE);
-        if (r.consumed) continue;
+        if (r.consumed && !toggle) continue;
+        if (!r.consumed) toggle = false;
+      }
+      if (toggle) {
+        p.mode.toggle();
+        InvalidateRect(h, nullptr, FALSE);
+        continue;
       }
     }
     TranslateMessage(&msg);
